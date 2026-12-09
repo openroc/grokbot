@@ -1,0 +1,295 @@
+# 风控
+
+> 本文档逐条列出 `grokbot` 的每一道闸门：触发条件、默认值、拒绝时会发生什么。
+> 相关：[`ARCHITECTURE.md`](ARCHITECTURE.md)、[`GROK_INTEGRATION.md`](GROK_INTEGRATION.md)。
+
+---
+
+## 0. 总原则
+
+> **Fail-closed：无法证明安全的订单，一律不发。**
+
+具体表现为四条：
+
+1. **只拒不放。** 超限的订单被拒绝并记录，**不做静默缩量**。
+   缩量会让模型以为「我要的仓位已经建好了」，从而在后续逻辑里做出错误判断。
+2. **每条拒绝都有名字。** 每一次拒绝都带一个 `rule` 字段
+   （如 `max_daily_loss`、`price_tick`、`duplicate_order`），可统计、可告警、可复盘。
+3. **拒绝即留痕。** 拒绝写入日志、写入审计库的 `risk_evaluations` 表、
+   计入 `AppStatus.risk_blocks` 与仿真的 `risk_violations` 指标。
+4. **模型无法绕过任何一道闸门。** 模型只有提议权；筛查、风控、执行三层都在确定性代码里。
+
+风控分两层：
+
+| 层 | 文件 | 管什么 |
+| --- | --- | --- |
+| 组合层 | `risk/manager.py`（`RiskManager`） | 资金、仓位、敞口、亏损、频率 |
+| 订单层 | `risk/guards.py`（`GuardSet`） | 单笔订单的卫生检查 |
+
+---
+
+## 1. 组合层 `RiskManager`
+
+### 1.1 仓位测算 `size_order()`
+
+固定分数风险模型，逐层取最小值：
+
+```
+① 基础仓位   = 权益 × risk_per_trade × weight ÷ max(0.01, max_price_deviation × 价格)
+   其中 weight = clamp(suggested_position_pct / max_position_per_market, 0, 1)
+② 单市场上限 = 权益 × max_position_per_market ÷ 价格  （减掉当前持仓）
+③ 流动性上限 = 可见深度 × max_book_participation
+④ 单笔上限   = max_order_size
+⑤ 现金上限   = (现金 − 现金 × min_cash_reserve) ÷ 价格   （仅买入）
+⑥ 量化       = 向下取整到 size_quantum 的整数倍
+```
+
+第③ 步的含义：**永远不吞掉整个盘口**。吃掉 25% 以上的挂单量，实际成交价会远差于
+挂单价，那笔交易的真实风险远超模型设想的止损距离。
+
+第⑥ 步保证数量符合交易所的 `stepSize`，避免下单被交易所拒绝。
+
+**平仓有特殊待遇**：`market_headroom()` 在减少仓位时（平多、平空）允许
+「先清空当前仓位，再按同一上限开新仓」，即 `current + cap_shares`。
+减仓不应该被仓位上限挡住。
+
+### 1.2 限额检查 `check_limits()`
+
+按顺序检查，**第一个触发就抛 `RiskViolation`**，附带规则名与上下文：
+
+| 规则名 | 条件 | 默认值 | 说明 |
+| --- | --- | --- | --- |
+| `max_daily_loss` | 当日亏损比例 > 阈值 | `0.03`（3%） | 当日权益较日初的跌幅 |
+| `max_drawdown` | 当前回撤 > 阈值 | `0.10`（10%） | 相对当日峰值权益 |
+| `max_total_exposure` | 总敞口 / 权益 > 阈值 | `0.60` | 所有持仓市值之和 |
+| `max_orders_per_minute` | 最近 60 秒下单数 ≥ 阈值 | `10` | 滑动窗口 |
+| `max_orders_per_day` | 当日下单总数 ≥ 阈值 | `200` | 自然日切分，跨日自动清零 |
+
+- 当日亏损 = 已实现 + 浮动盈亏，相对**当日开盘权益**（`_day_start_equity`）。
+- 回撤 = `(峰值权益 − 当前权益) / 峰值权益`，峰值随权益新高上移。
+- 订单计数在每次成功下单后 `register_order()` 累加。
+
+### 1.3 其它组合级约束
+
+| 项 | 配置 | 默认 | 作用 |
+| --- | --- | --- | --- |
+| 单市场敞口 | `max_position_per_market` | `0.25` | 单个 symbol 的市值上限 |
+| 现金保留 | `min_cash_reserve` | `0.10` | 至少留 10% 现金不用于开仓 |
+| 单笔风险 | `risk_per_trade` | `0.01` | 单笔最多亏 1% 权益 |
+| 杠杆 | `max_leverage` | `1.0` | 现货，不加杠杆 |
+| 止损 | `stop_loss_pct` | `0.02` | 浮亏达 2% 触发止损离场（**仅回测链路启用**，见第 3 节） |
+| 止损后冷却 | `cooldown_after_stop_s` | `1800` | **已定义但尚未接线**，见第 9 节 |
+| 最低置信度 | `min_confidence` | `0.55` | 低于此值的提议直接 HOLD |
+| 强制止损 | `require_stop_loss` | `true` | 无止损的方向性提议直接 HOLD |
+
+> PRD 给出的单笔风险区间是 0.5%~1%。默认取上限 1%，
+> 其余按「宁可少做，不可做错」的取向收紧。
+
+---
+
+## 2. 订单层 `GuardSet`
+
+`validate(order, reference_price)` 依次执行，**第一个失败即抛 `RiskViolation`**，
+并把这次拒绝追加到 `GuardSet.rejected`：
+
+| 顺序 | 规则名 | 检查 | 配置 |
+| --- | --- | --- | --- |
+| 1 | `kill_switch` | 全局紧急停止是否拉起 | 文件 `data/kill_switch.json` |
+| 2 | `max_open_orders` | 未完成订单数 ≥ 上限 | `max_open_orders`（8） |
+| 3 | `duplicate_order` | 是否与 `duplicate_window_s` 内的订单完全相同 | `duplicate_window_s`（60s） |
+| 4 | `price_out_of_range` | 价格是否在绝对区间内 | `min_price` / `max_price` |
+| 5 | `price_tick` | 价格是否为 tick size 的整数倍 | 按 symbol 取交易所 `tickSize` |
+| 6 | `max_price_deviation` | 与参考价的偏离是否超限 | `max_price_deviation`（5%） |
+| 7 | `min_order_size` | 数量是否过小 | `min_order_size`（0.001） |
+| 8 | `max_order_size` | 数量是否过大 | `max_order_size`（5.0） |
+
+### 2.1 去重指纹
+
+```python
+raw = f"{token_id}|{side}|{price:.6f}|{size:.4f}"
+fingerprint = sha256(raw)[:16]
+```
+
+同一个 symbol、同方向、同价格、同数量，在 `duplicate_window_s` 内只能发一次。
+防止模型在行情震荡时反复发出同一笔委托。
+
+### 2.2 绝对价格区间
+
+早期版本假设价格在 `(0, 1)`（那是预测市场概率的价格）。
+加密货币价格远高于 1，因此改为可配置的绝对区间：
+
+| 配置 | 默认 | 说明 |
+| --- | --- | --- |
+| `min_price` | `0.00000001` | 低于此价视为无效报价 |
+| `max_price` | `1000000` | 高于此价视为异常 |
+
+### 2.3 Tick 对齐
+
+`round_price()` 把价格对齐到交易所报告的 tick size：
+
+```python
+(price / tick).quantize(Decimal("1")) * tick
+```
+
+`GuardSet.set_tick_size(symbol, tick)` 在运行时装载交易所的 `tickSize`，
+`tick_size_for()` 在 symbol 未登记时回落到 `execution.price_tick`。
+
+### 2.4 幂等 `client_order_id`
+
+`new_client_order_id()` 给每张订单生成稳定 ID，**重试时复用同一个 ID**。
+这样即使网络超时后重发，交易所也只会把它认作同一张订单，不会变成两张。
+这是 OMS 幂等性的基础。
+
+---
+
+## 3. 保护性平仓
+
+模型给的 `stop_loss` / `take_profit` 不只是建议——它们会被 `app.py` 记为
+**保护价位**：
+
+```python
+self._protective[symbol] = {"stop_loss": ..., "take_profit": ...}
+```
+
+每轮循环末尾 `_protective_exits()` 检查：
+
+- 多头：价格 ≤ stop_loss 或 ≥ take_profit → 强制平仓
+- 空头：价格 ≥ stop_loss 或 ≤ take_profit → 强制平仓
+
+**平仓价必须穿越价差**：多头用 `book.best_bid`、空头用 `book.best_ask`。
+用中间价挂单在盘口上是不现实的，那样单子会一直挂着不成交。
+
+另外还有一层系统级止损：`risk.stop_loss_pct`（默认 2%）按持仓浮动盈亏触发，
+不依赖模型是否给了止损价位。
+
+> **注意实现范围**：`RiskManager.stop_loss_signals()`（系统级按浮动亏损强平）
+> 目前只在**回测链路**（`simulation/backtest.py`）中被调用。
+> 在线 `paper` / `live` 链路当前依赖的是上面那层「模型保护价位」触发。
+> 若要在实盘也启用系统级强平，需要在 `app.py::step()` 的收尾处补一次
+> `risk.stop_loss_signals(marks)` 调用。
+
+---
+
+## 4. 紧急停止（kill switch）
+
+文件式开关，路径 `monitoring.kill_switch_path`（默认 `data/kill_switch.json`）：
+
+```json
+{
+  "engaged": true,
+  "reason": "manual stop",
+  "timestamp": 1730000000.0
+}
+```
+
+**为什么用文件而不是内存标志**：进程可能已经不可靠了。
+运维可以在一台没挂到交易进程上的机器上直接写这个文件，
+下一个轮询周期（`market_data.poll_interval_s`，默认 2 秒）内生效。
+
+```bash
+grokbot kill-switch engage --reason "manual stop"
+grokbot kill-switch status
+grokbot kill-switch release
+grokbot kill-switch toggle
+```
+
+拉起后：**所有新订单被拒绝**（`kill_switch` 规则），主循环继续运行但不再下单。
+解除必须由人显式执行，系统不会自动恢复。
+
+执行失败连续超过阈值时也会自动拉起（见 [`OPERATIONS.md`](OPERATIONS.md)）。
+
+---
+
+## 5. 熔断器与错误监控
+
+### 5.1 HTTP 熔断器（`http.py`）
+
+`CircuitBreaker` 三态：`closed` → `open` → `half_open`。
+
+- 连续失败达到 `network.circuit_failure_threshold`（默认 5）→ 打开，
+  之后所有请求直接失败，不再打到交易所。
+- 经过 `network.circuit_reset_s`（默认 30 秒）→ 进入 `half_open`，
+  放行一个探测请求；成功则回到 `closed`，失败则重新打开。
+
+### 5.2 错误窗口（`monitoring.py`）
+
+`ErrorMonitor` 维护一个滑动窗口（`monitoring.error_window_s`，默认 300 秒），
+窗口内错误数达到 `monitoring.error_threshold`（默认 5）时触发告警。
+用于捕捉「不是单次失败、而是系统性故障」。
+
+---
+
+## 6. 模式隔离
+
+不同模式下的行为是硬隔离的，不是靠一个 if 判断：
+
+| 模式 | 下单目标 | 凭证要求 |
+| --- | --- | --- |
+| `simulation` | 进程内合成 broker | 无 |
+| `backtest` | 合成 broker | 无 |
+| `paper` | 纸面撮合 broker | 行情连通性 |
+| `live` | **真实下单** | Binance 凭证 + CLI `--yes` |
+
+`live` 模式：
+
+1. 启动即校验 `BINANCE_API_KEY` / `BINANCE_API_SECRET` 是否存在，缺失直接拒绝启动。
+2. CLI 的 `live` 子命令必须带 `--yes`，否则**退出码 3**，
+   并在 stderr 打印含 "real money" 的警告。
+
+---
+
+## 7. 配置参考（默认值）
+
+```yaml
+risk:
+  bankroll: 1000.0
+  risk_per_trade: 0.01          # 单笔风险 1%
+  max_position_per_market: 0.25 # 单市场上限 25%
+  max_total_exposure: 0.60      # 总敞口 60%
+  max_daily_loss: 0.03          # 日亏熔断 3%
+  max_drawdown: 0.10            # 回撤熔断 10%
+  min_cash_reserve: 0.10        # 保留 10% 现金
+  max_orders_per_minute: 10
+  max_orders_per_day: 200
+  max_open_orders: 8
+  max_price_deviation: 0.05     # 价格偏离参考价 5%
+  min_order_size: 0.001
+  max_order_size: 5.0
+  size_quantum: 0.001           # 数量步进
+  stop_loss_pct: 0.02           # 系统级止损 2%
+  max_book_participation: 0.25  # 最多吃 25% 可见深度
+  max_leverage: 1.0             # 现货，无杠杆
+  require_stop_loss: true
+  min_confidence: 0.55
+  cooldown_after_stop_s: 1800
+```
+
+全部键的含义与调整建议见 [`CONFIGURATION.md`](CONFIGURATION.md)。
+
+---
+
+## 8. 尚未实现的风控能力
+
+诚实列出，避免误解：
+
+| PRD 要求 | 状态 |
+| --- | --- |
+| 人工审批门控（人工确认后才下单） | ❌ 未实现 |
+| 撤单重挂（reprice） | ❌ 未实现（超时会撤单，但不以新价重挂） |
+| 对账（reconciliation）流程 | ❌ 未实现 |
+| 杠杆控制 | ⚠️ 现货场景，`max_leverage` 固定 1.0，没有多空杠杆账户支持 |
+| 逐仓/全仓保证金模型 | ❌ 未实现（现货无保证金） |
+
+---
+
+## 9. 已定义但未接线的配置项
+
+以下配置项在 `config.py` 中有定义、有默认值、能通过校验，
+但**当前代码路径里没有实际生效**。列在这里是为了避免给出「已经生效」的错觉。
+
+| 配置项 | 默认 | 现状 |
+| --- | --- | --- |
+| `risk.cooldown_after_stop_s` | `1800` | 止损后冷却时间。止损触发后本应暂停该标的的新开仓，当前未实现 |
+| `risk.stop_loss_pct` | `0.02` | 系统级浮亏强平。目前只在回测链路生效，在线链路未接线（见第 3 节） |
+| `risk.max_leverage` | `1.0` | 只被记录进审计字段，不用于计算（现货恒为 1） |
+

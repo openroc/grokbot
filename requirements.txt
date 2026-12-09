@@ -1,0 +1,6 @@
+# Runtime dependencies
+requests>=2.31
+PyYAML>=6.0
+
+# Live trading uses the built-in HMAC-SHA256 Binance REST client
+# (src/grokbot/clients/binance.py) - no exchange SDK is required.

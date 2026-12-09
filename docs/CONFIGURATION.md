@@ -1,0 +1,423 @@
+# 配置参考
+
+> 本文档列出 `grokbot` 的全部配置键、环境变量与调整建议。
+> 相关：[`INSTALLATION.md`](INSTALLATION.md)、[`RISK_CONTROLS.md`](RISK_CONTROLS.md)。
+
+---
+
+## 0. 关于 PRD 第 9 节的待定项
+
+PRD 第 9 节列出三项尚未最终拍板的细节：**目标市场/品种**、**交易风格与周期**、
+**技术栈与交互方式**。当前代码按下述**默认假设**实现：
+
+| PRD 待定项 | 当前默认假设 |
+| --- | --- |
+| 目标市场/品种 | 加密货币，Binance **现货**（`BTCUSDT`、`ETHUSDT`），无杠杆 |
+| 交易风格与周期 | 波段 / 日内；默认 K 线周期 `15m`，轮询 `2s`，决策评测间隔 `300s` |
+| 技术栈与交互方式 | Python 3.10+；交互方式为 CLI（12 个子命令）+ 飞书告警；回测用自研引擎 |
+
+这三项**尚未经最终确认**。如果实际需求不同，改动集中在：
+交易所接入（`clients/`）、`config.yaml` 的 `market_data` / `triggers` 段、
+以及 `README` / `docs` 里的措辞；风控与决策层的结构不需要动。
+
+---
+
+## 1. 三层加载顺序
+
+1. **默认值**——`src/grokbot/config.py` 里的 dataclass 默认值。
+2. **YAML 文件**——默认 `config/config.yaml`，路径可用 `--config` 或 `GROKBOT_CONFIG` 指定。
+3. **环境变量**——**永远覆盖**文件。
+
+```python
+from grokbot.config import Settings
+settings = Settings.load("config/config.yaml")
+```
+
+**加载即校验**：任何不合法的值在启动时抛 `ConfigError`，不会拖到交易中途才炸。
+YAML 里出现未知的段或未知的键，也会直接报错——不会静默忽略。
+
+---
+
+## 2. 顶层
+
+| 键 | 类型 | 默认 | 说明 |
+| --- | --- | --- | --- |
+| `mode` | str | `paper` | `paper` / `live` / `backtest` / `simulation` |
+| `symbols` | list[str] | `[]` | 交易对列表，Binance 现货大写，如 `BTCUSDT` |
+
+`mode` 只接受这四个值，其它值在加载时就被拒绝。
+
+---
+
+## 3. `network` —— HTTP 传输
+
+| 键 | 默认 | 说明 |
+| --- | --- | --- |
+| `exchange_host` | `https://api.binance.com` | 下单接口主机 |
+| `data_host` | `https://api.binance.com` | 行情接口主机 |
+| `request_timeout_s` | `10.0` | 单次请求超时 |
+| `max_retries` | `3` | 可重试错误的最大重试次数 |
+| `backoff_base_s` | `0.5` | 指数退避基数 |
+| `backoff_max_s` | `8.0` | 退避上限 |
+| `rate_limit_per_s` | `8.0` | 令牌桶速率 |
+| `circuit_failure_threshold` | `5` | 连续失败多少次打开熔断器 |
+| `circuit_reset_s` | `30.0` | 熔断后多久进入半开状态 |
+| `proxy` | `null` | 代理，如 `http://127.0.0.1:7890` |
+| `user_agent` | `grokbot/0.1` | User-Agent |
+
+可重试的 HTTP 状态码：`408, 425, 429, 500, 502, 503, 504`。
+`429` 会走指数退避 + 抖动。
+
+---
+
+## 4. `market_data` —— 行情采集
+
+| 键 | 默认 | 说明 |
+| --- | --- | --- |
+| `poll_interval_s` | `2.0` | 轮询间隔 |
+| `max_staleness_s` | `15.0` | 超过这个时间的盘口视为陈旧，**不会进模型上下文** |
+| `record` | `true` | 是否把行情录进 SQLite |
+| `db_path` | `data/marketdata.sqlite` | 录制库路径 |
+| `history_window` | `200` | 内存中保留的盘口历史长度 |
+| `book_depth` | `20` | 盘口深度档数 |
+| `kline_interval` | `15m` | K 线周期 |
+| `kline_limit` | `100` | K 线根数 |
+
+---
+
+## 5. `strategy` —— 策略选择
+
+| 键 | 默认 | 说明 |
+| --- | --- | --- |
+| `name` | `grok` | `grok` / `grok_replay` / `order_book_imbalance` / `momentum` |
+| `params` | `{}` | 策略参数（JSON 对象） |
+
+- `grok`：实时调用模型。
+- `grok_replay`：消费审计库里已记录的模型决策，**不消耗 token**。
+- `order_book_imbalance` / `momentum`：确定性策略，作为回测基线。
+
+---
+
+## 6. `risk` —— 风控限额
+
+| 键 | 默认 | 校验 | 说明 |
+| --- | --- | --- | --- |
+| `bankroll` | `1000.0` | `> 0` | 起始资金（计价货币，通常 USDT） |
+| `risk_per_trade` | `0.01` | `(0,1]` | 单笔风险占权益比例 |
+| `max_position_per_market` | `0.25` | `(0,1]` | 单市场敞口上限 |
+| `max_total_exposure` | `0.60` | `(0,1]` | 总敞口上限 |
+| `max_daily_loss` | `0.03` | `(0,1]` | 日亏熔断阈值 |
+| `max_drawdown` | `0.10` | `(0,1]` | 回撤熔断阈值 |
+| `min_cash_reserve` | `0.10` | `[0,1)` | 保留现金比例 |
+| `max_orders_per_minute` | `10` | `> 0` | 每分钟下单上限 |
+| `max_orders_per_day` | `200` | `> 0` | 每日下单上限 |
+| `max_open_orders` | `8` | — | 未完成订单数上限 |
+| `max_price_deviation` | `0.05` | `(0,1]` | 与参考价的最大偏离 |
+| `min_order_size` | `0.001` | `> 0` | 最小下单量 |
+| `max_order_size` | `5.0` | `≥ min_order_size` | 最大下单量 |
+| `size_quantum` | `0.001` | `(0, min_order_size]` | 数量步进 |
+| `stop_loss_pct` | `0.02` | `(0,1]` | 系统级浮亏强平（**当前仅回测链路生效**） |
+| `max_book_participation` | `0.25` | `(0,1]` | 最多吃掉多少比例的可见深度 |
+| `max_leverage` | `1.0` | `≥ 1` | 杠杆上限（现货恒为 1） |
+| `require_stop_loss` | `true` | — | 无止损的方向性提议是否拒绝 |
+| `min_confidence` | `0.55` | `[0,1]` | 最低置信度 |
+| `cooldown_after_stop_s` | `1800.0` | — | 止损后冷却秒数（**当前未接线**） |
+
+交叉校验：`max_position_per_market` 不得大于 `max_total_exposure`；
+`size_quantum` 不得大于 `min_order_size`。
+
+**调整建议**：第一次跑实盘前，先把 `bankroll` 设成你实际账户的权益，
+其余保持默认。想更保守就把 `risk_per_trade` 降到 `0.005`、
+`max_total_exposure` 降到 `0.3`。
+
+---
+
+## 7. `execution` —— 订单生命周期
+
+| 键 | 默认 | 说明 |
+| --- | --- | --- |
+| `order_timeout_s` | `30.0` | 订单超时 |
+| `cancel_on_timeout` | `true` | 超时是否撤单 |
+| `max_attempts` | `3` | 最大尝试次数 |
+| `retry_backoff_s` | `1.0` | 重试退避基数 |
+| `duplicate_window_s` | `60.0` | 去重窗口 |
+| `price_tick` | `0.01` | 默认 tick size（symbol 未登记时回落到它） |
+| `slippage_bps` | `20.0` | 滑点基点 |
+| `latency_ms_mean` | `120.0` | 延迟模型均值（毫秒） |
+| `latency_ms_std` | `40.0` | 延迟模型标准差 |
+| `partial_fill_ratio` | `0.35` | 部分成交比例 |
+| `paper_fill_ratio` | `1.0` | 纸面成交比例 |
+
+`latency_*` 与 `partial_fill_ratio` 是仿真用的随机模型，
+种子固定则结果可复现；真实 `live` 模式下延迟由交易所决定。
+
+---
+
+## 8. `monitoring` —— 日志与监控
+
+| 键 | 默认 | 说明 |
+| --- | --- | --- |
+| `log_level` | `INFO` | `DEBUG` / `INFO` / `WARNING` / `ERROR` |
+| `log_file` | `logs/grokbot.log` | 日志文件 |
+| `json_logs` | `false` | 是否输出 JSON 结构化日志 |
+| `error_threshold` | `5` | 错误窗口内多少次错误触发告警 |
+| `error_window_s` | `300.0` | 错误窗口长度 |
+| `alert_webhook` | `null` | 通用错误告警 webhook |
+| `heartbeat_interval_s` | `30.0` | 心跳间隔 |
+| `audit_db_path` | `data/audit.sqlite` | 审计库路径 |
+| `kill_switch_path` | `data/kill_switch.json` | kill switch 文件路径 |
+
+---
+
+## 9. `grok` —— 模型
+
+| 键 | 默认 | 校验 | 说明 |
+| --- | --- | --- | --- |
+| `enabled` | `true` | — | 是否启用模型 |
+| `base_url` | `https://api.x.ai/v1` | 必须 `https://` | API 基址 |
+| `model` | `grok-4.7` | 非空 | 模型 ID |
+| `api_key_env` | `XAI_API_KEY` | — | **存放密钥的环境变量名**（不是密钥本身） |
+| `temperature` | `0.2` | `[0,2]` | 采样温度 |
+| `max_tokens` | `1024` | `> 0` | 单次最大输出 token |
+| `timeout_s` | `30.0` | `> 0` | 硬超时；超时降级 HOLD |
+| `max_tool_rounds` | `3` | `≥ 0` | 工具调用最大轮数 |
+| `daily_token_budget` | `500000` | `≥ 0` | 每日 token 上限；`0` = 不限 |
+| `enable_live_search` | `false` | — | 是否启用服务端 `web_search` |
+| `conversation_id` | `""` | — | 会话 ID，用于服务端缓存 |
+| `system_prompt` | `""` | — | 自定义系统提示词；留空用内置 |
+| `price_band_pct` | `0.02` | `[0,1]` | 模型价格与市价的最大允许距离 |
+
+---
+
+## 10. `triggers` —— 何时允许模型思考
+
+| 键 | 默认 | 校验 | 说明 |
+| --- | --- | --- | --- |
+| `enabled` | `true` | — | 是否启用门控 |
+| `interval_s` | `300.0` | `> 0` | 定时触发间隔 |
+| `event_price_move_pct` | `0.03` | `(0,1]` | 价格异动阈值 |
+| `event_atr_spike` | `2.5` | — | ATR 尖峰倍数 |
+| `event_news` | `true` | — | 有新闻时触发 |
+| `position_pnl_threshold_pct` | `0.02` | — | 持仓浮动盈亏阈值 |
+| `min_eval_interval_s` | `60.0` | `≥ 0` | 去抖间隔 |
+| `max_evaluations_per_hour` | `20` | `> 0` | 每小时评测次数上限 |
+
+---
+
+## 11. `intel` —— 舆情
+
+| 键 | 默认 | 校验 | 说明 |
+| --- | --- | --- | --- |
+| `enabled` | `false` | — | 是否启用新闻抓取 |
+| `feeds` | `[]` | — | RSS 源列表 |
+| `lookback_minutes` | `120` | `> 0` | 回看窗口 |
+| `max_items` | `20` | `> 0` | 最多保留条数 |
+| `request_timeout_s` | `10.0` | `> 0` | 抓取超时 |
+| `use_grok_sentiment` | `false` | — | 是否用模型做情绪打分（默认用词典） |
+| `min_relevance` | `0.2` | — | 相关度阈值 |
+
+---
+
+## 12. `alerts` —— 告警
+
+| 键 | 默认 | 校验 | 说明 |
+| --- | --- | --- | --- |
+| `feishu_webhook` | `null` | — | 飞书机器人 webhook |
+| `telegram_bot_token` | `null` | — | Telegram bot token |
+| `telegram_chat_id` | `null` | 有 token 时必填 | Telegram chat id |
+| `slack_webhook` | `null` | — | Slack incoming webhook |
+| `dry_run` | `true` | — | `true` = 只记日志，不发请求 |
+| `notify_on` | `decision, fill, risk_block, circuit_breaker, kill_switch` | — | 哪些事件发通知 |
+| `timeout_s` | `5.0` | `> 0` | 发送超时 |
+
+**`dry_run` 默认为 `true`**。第一次配置告警时先保持 dry-run，
+用 `grokbot alerts-test` 确认内容无误，再关掉它。
+
+> 当前**没有 Discord 通道**（PRD 提到过）。
+
+---
+
+## 13. 环境变量
+
+| 变量 | 作用 |
+| --- | --- |
+| `GROKBOT_CONFIG` | 配置文件路径 |
+| `GROKBOT_MODE` | 覆盖 `mode` |
+| `GROKBOT_BANKROLL` | 覆盖 `risk.bankroll` |
+| `GROKBOT_SYMBOLS` | 覆盖 `symbols`（逗号分隔） |
+| `GROKBOT_LOG_LEVEL` | 覆盖 `monitoring.log_level` |
+| `GROKBOT_LOG_FILE` | 覆盖 `monitoring.log_file` |
+| `GROKBOT_DB_PATH` | 覆盖 `market_data.db_path` |
+| `GROKBOT_PROXY` | 覆盖 `network.proxy` |
+| `GROKBOT_MODEL` | 覆盖 `grok.model` |
+| `GROKBOT_FEISHU_WEBHOOK` | 覆盖 `alerts.feishu_webhook` |
+| `GROKBOT_ALERT_WEBHOOK` | 覆盖 `monitoring.alert_webhook` |
+| `GROKBOT_DRY_RUN` | 覆盖 `alerts.dry_run`（`1/true/yes/on` 为真） |
+
+### 凭证类环境变量（不经过配置系统）
+
+| 变量 | 用途 |
+| --- | --- |
+| `XAI_API_KEY` | xAI API key（变量名由 `grok.api_key_env` 指定） |
+| `BINANCE_API_KEY` | Binance API key |
+| `BINANCE_API_SECRET` | Binance API secret |
+
+> `config.py` 的模块文档里提到过 `GROKBOT_XAI_API_KEY`，
+> 但**当前实现没有读取它**。请直接使用 `XAI_API_KEY`，
+> 或修改 `grok.api_key_env` 指向你习惯的变量名。
+
+---
+
+## 14. 完整示例
+
+```yaml
+mode: paper
+
+symbols:
+  - "BTCUSDT"
+  - "ETHUSDT"
+
+network:
+  exchange_host: "https://api.binance.com"
+  data_host: "https://api.binance.com"
+  request_timeout_s: 10.0
+  max_retries: 3
+  backoff_base_s: 0.5
+  backoff_max_s: 8.0
+  rate_limit_per_s: 8.0
+  circuit_failure_threshold: 5
+  circuit_reset_s: 30.0
+  proxy: null
+  user_agent: "grokbot/1.0"
+
+market_data:
+  poll_interval_s: 2.0
+  max_staleness_s: 15.0
+  record: true
+  db_path: "data/marketdata.sqlite"
+  history_window: 200
+  book_depth: 20
+  kline_interval: "15m"
+  kline_limit: 100
+
+strategy:
+  name: "grok"
+  params: {}
+
+risk:
+  bankroll: 1000.0
+  risk_per_trade: 0.01
+  max_position_per_market: 0.25
+  max_total_exposure: 0.60
+  max_daily_loss: 0.03
+  max_drawdown: 0.10
+  min_cash_reserve: 0.10
+  max_orders_per_minute: 10
+  max_orders_per_day: 200
+  max_open_orders: 8
+  max_price_deviation: 0.05
+  min_order_size: 0.001
+  max_order_size: 5.0
+  size_quantum: 0.001
+  stop_loss_pct: 0.02
+  max_book_participation: 0.25
+  max_leverage: 1.0
+  require_stop_loss: true
+  min_confidence: 0.55
+  cooldown_after_stop_s: 1800
+
+execution:
+  order_timeout_s: 30.0
+  cancel_on_timeout: true
+  max_attempts: 3
+  retry_backoff_s: 1.0
+  duplicate_window_s: 60.0
+  price_tick: 0.01
+  slippage_bps: 20.0
+  latency_ms_mean: 120.0
+  latency_ms_std: 40.0
+  partial_fill_ratio: 0.35
+  paper_fill_ratio: 1.0
+
+monitoring:
+  log_level: "INFO"
+  log_file: "logs/grokbot.log"
+  json_logs: false
+  error_threshold: 5
+  error_window_s: 300.0
+  alert_webhook: null
+  heartbeat_interval_s: 30.0
+  audit_db_path: "data/audit.sqlite"
+  kill_switch_path: "data/kill_switch.json"
+
+grok:
+  enabled: true
+  base_url: "https://api.x.ai/v1"
+  model: "grok-4.7"
+  api_key_env: "XAI_API_KEY"
+  temperature: 0.2
+  max_tokens: 1024
+  timeout_s: 30.0
+  max_tool_rounds: 3
+  daily_token_budget: 500000
+  enable_live_search: false
+  conversation_id: ""
+  system_prompt: ""
+  price_band_pct: 0.02
+
+triggers:
+  enabled: true
+  interval_s: 300.0
+  event_price_move_pct: 0.03
+  event_atr_spike: 2.5
+  event_news: true
+  position_pnl_threshold_pct: 0.02
+  min_eval_interval_s: 60.0
+  max_evaluations_per_hour: 20
+
+intel:
+  enabled: false
+  feeds: []
+  lookback_minutes: 120
+  max_items: 20
+  request_timeout_s: 10.0
+  use_grok_sentiment: false
+  min_relevance: 0.2
+
+alerts:
+  feishu_webhook: null
+  telegram_bot_token: null
+  telegram_chat_id: null
+  slack_webhook: null
+  dry_run: true
+  notify_on:
+    - decision
+    - fill
+    - risk_block
+    - circuit_breaker
+    - kill_switch
+  timeout_s: 5.0
+```
+
+---
+
+## 15. 命令行覆盖
+
+全局参数（放在子命令**之前**）：
+
+```bash
+grokbot --mode paper --bankroll 500 --symbols BTCUSDT,ETHUSDT doctor --offline
+grokbot --config /etc/grokbot/config.yaml paper --duration 600
+```
+
+命令行参数优先于环境变量，环境变量优先于 YAML。
+
+---
+
+## 16. 密钥管理
+
+- **永远不要**把 API key 写进 `config.yaml`、`.env` 提交进仓库或日志。
+- 配置里只出现**变量名**（`grok.api_key_env`）。
+- `.env.example` 是模板，里面没有真实值。
+- 用系统环境变量、进程管理器或密钥管理服务注入。
+- 轮换密钥时只需更新环境变量，不用改配置。

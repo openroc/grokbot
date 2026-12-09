@@ -1,0 +1,151 @@
+"""Prompt assembly for the Grok decision layer.
+
+The model is asked to act as a *trade analyst*: it explains what it sees and
+proposes an action, while deterministic risk code decides whether the
+proposal may be executed.  The prompt therefore states the hard rules
+(never place orders, always answer with one JSON object, stop-loss required
+for directional actions, HOLD when uncertain).
+"""
+from __future__ import annotations
+
+import json
+from typing import Any
+
+#: Maximum number of candles injected into the prompt.
+MAX_CANDLES = 20
+
+#: Maximum number of news items injected into the prompt.
+MAX_NEWS = 10
+
+#: Context keys that are copied into the prompt.
+SUPPORTED_KEYS = (
+    "symbol",
+    "price",
+    "bid",
+    "ask",
+    "spread_pct",
+    "indicators",
+    "position",
+    "portfolio",
+    "candles",
+    "news",
+    "recent_decisions",
+)
+
+#: Keys whose float values are rendered as strings (prices).
+PRICE_KEYS = frozenset(
+    {
+        "price",
+        "bid",
+        "ask",
+        "last",
+        "open",
+        "high",
+        "low",
+        "close",
+        "entry_price",
+        "avg_price",
+        "mark_price",
+        "stop_loss",
+        "take_profit",
+    }
+)
+
+DEFAULT_SYSTEM_PROMPT: str = (
+    "You are the trade analyst of a risk-controlled trading bot.\n"
+    "You never place, modify or cancel orders; deterministic risk code executes your proposals.\n"
+    "Always answer with a single JSON object that matches the trading_decision schema "
+    "(action, symbol, confidence, suggested_position_pct, stop_loss, take_profit, rationale, "
+    "time_horizon) and nothing else.\n"
+    "BUY, SELL and CLOSE proposals require a stop_loss; HOLD and ADJUST_SL_TP do not.\n"
+    "Be conservative: keep suggested_position_pct small, never exceed the supplied risk limits, "
+    "and do not invent data that is missing from the context.\n"
+    "When the signal is weak or the data is ambiguous, return HOLD with low confidence.\n"
+    "Do not include markdown fences, comments or extra keys."
+)
+
+
+def _render_value(key: str, value: Any) -> Any:
+    """Render a single value, turning prices into strings."""
+    if isinstance(value, bool) or value is None:
+        return value
+    if isinstance(value, (int, float)):
+        if key in PRICE_KEYS:
+            return repr(float(value))
+        return value
+    if isinstance(value, dict):
+        return {k: _render_value(str(k), v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_render_value(key, item) for item in value]
+    return value
+
+
+def _truncate(items: list[Any], limit: int) -> list[Any]:
+    """Keep at most the last ``limit`` items."""
+    if len(items) <= limit:
+        return list(items)
+    return list(items[-limit:])
+
+
+def render_context(context: dict[str, Any]) -> str:
+    """Serialise the market context compactly for the prompt.
+
+    Only the supported keys are included, long lists are truncated and prices
+    are rendered as strings so the model cannot lose precision.
+
+    Args:
+        context: Raw market/state context.
+
+    Returns:
+        A compact JSON string.
+    """
+    if not context:
+        return "{}"
+    payload: dict[str, Any] = {}
+    for key in SUPPORTED_KEYS:
+        if key not in context:
+            continue
+        value = context[key]
+        if key == "candles" and isinstance(value, (list, tuple)):
+            value = _truncate(list(value), MAX_CANDLES)
+        elif key == "news" and isinstance(value, (list, tuple)):
+            value = _truncate(list(value), MAX_NEWS)
+        payload[key] = _render_value(key, value)
+    return json.dumps(payload, ensure_ascii=False, separators=(",", ":"), default=str)
+
+
+def build_messages(
+    symbol: str,
+    context: dict[str, Any],
+    news: list[dict[str, Any]] | None = None,
+) -> list[dict[str, Any]]:
+    """Assemble the chat messages for a single decision request.
+
+    Args:
+        symbol: Market symbol under analysis.
+        context: Market/state context.
+        news: Optional news items merged into the context.
+
+    Returns:
+        A list of chat messages (system + user).
+    """
+    merged = dict(context or {})
+    if news:
+        items = list(merged.get("news") or []) + list(news)
+        merged["news"] = _truncate(items, MAX_NEWS)
+    rendered = render_context(merged)
+    user_content = f"Symbol: {symbol}\nMarket context:\n{rendered}"
+    return [
+        {"role": "system", "content": DEFAULT_SYSTEM_PROMPT},
+        {"role": "user", "content": user_content},
+    ]
+
+
+__all__ = [
+    "DEFAULT_SYSTEM_PROMPT",
+    "MAX_CANDLES",
+    "MAX_NEWS",
+    "SUPPORTED_KEYS",
+    "build_messages",
+    "render_context",
+]

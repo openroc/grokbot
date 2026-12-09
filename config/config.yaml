@@ -1,0 +1,137 @@
+# grokbot configuration
+#
+# Every value can be overridden by environment variables; see docs/CONFIGURATION.md.
+# Secrets are never stored here - only the *name* of the environment variable
+# that holds them (`grok.api_key_env`).
+
+mode: paper                 # paper | live | backtest | simulation
+
+# Symbols to trade (Binance spot pairs, upper case).
+symbols:
+  - "BTCUSDT"
+  - "ETHUSDT"
+
+network:
+  exchange_host: "https://api.binance.com"
+  data_host: "https://api.binance.com"
+  request_timeout_s: 10.0
+  max_retries: 3
+  backoff_base_s: 0.5
+  backoff_max_s: 8.0
+  rate_limit_per_s: 8.0
+  circuit_failure_threshold: 5
+  circuit_reset_s: 30.0
+  proxy: null               # e.g. "http://127.0.0.1:7890"
+  user_agent: "grokbot/1.0"
+
+market_data:
+  poll_interval_s: 2.0
+  max_staleness_s: 15.0
+  record: true
+  db_path: "data/marketdata.sqlite"
+  history_window: 200
+  book_depth: 20
+  kline_interval: "15m"
+  kline_limit: 100
+
+strategy:
+  name: "grok"               # grok | grok_replay | order_book_imbalance | momentum
+  params: {}
+
+risk:
+  bankroll: 1000.0
+  risk_per_trade: 0.01          # risk 1% of equity per trade
+  max_position_per_market: 0.25
+  max_total_exposure: 0.60
+  max_daily_loss: 0.03          # circuit breaker at -3% of equity in a day
+  max_drawdown: 0.10            # circuit breaker at -10% peak-to-trough
+  min_cash_reserve: 0.10
+  max_orders_per_minute: 10
+  max_orders_per_day: 200
+  max_open_orders: 8
+  max_price_deviation: 0.05
+  min_order_size: 0.001         # smallest order in the quote asset
+  max_order_size: 5.0
+  size_quantum: 0.001           # size step of the exchange symbol filter
+  stop_loss_pct: 0.02           # close a position when the unrealised loss reaches 2%
+  max_book_participation: 0.25  # never take more than 25% of the visible top-3 depth
+  max_leverage: 1.0             # spot only - no leverage
+  require_stop_loss: true       # a proposal without a stop-loss is rejected
+  min_confidence: 0.55          # proposals below this confidence are rejected
+  cooldown_after_stop_s: 1800   # cool-down after a stop-loss was hit
+
+execution:
+  order_timeout_s: 30.0
+  cancel_on_timeout: true
+  max_attempts: 3
+  retry_backoff_s: 1.0
+  duplicate_window_s: 60.0
+  price_tick: 0.01
+  slippage_bps: 20.0
+  latency_ms_mean: 120.0
+  latency_ms_std: 40.0
+  partial_fill_ratio: 0.35
+  paper_fill_ratio: 1.0
+
+monitoring:
+  log_level: "INFO"
+  log_file: "logs/grokbot.log"
+  json_logs: false
+  error_threshold: 5
+  error_window_s: 300.0
+  alert_webhook: null
+  heartbeat_interval_s: 30.0
+  audit_db_path: "data/audit.sqlite"
+  kill_switch_path: "data/kill_switch.json"
+
+# -- the model ---------------------------------------------------------------
+grok:
+  enabled: true
+  base_url: "https://api.x.ai/v1"
+  model: "grok-4.7"
+  api_key_env: "XAI_API_KEY"    # name of the environment variable, never the key itself
+  temperature: 0.2
+  max_tokens: 1024
+  timeout_s: 30.0               # hard timeout; a timeout degrades to HOLD
+  max_tool_rounds: 3
+  daily_token_budget: 500000
+  enable_live_search: false
+  conversation_id: ""
+  system_prompt: ""
+  price_band_pct: 0.02          # maximum distance between the model price and the market price
+
+# -- when the model may think ------------------------------------------------
+triggers:
+  enabled: true
+  interval_s: 300.0             # periodic evaluation
+  event_price_move_pct: 0.03    # price moved more than 3%
+  event_atr_spike: 2.5          # ATR spike factor
+  event_news: true              # relevant news arrived
+  position_pnl_threshold_pct: 0.02
+  min_eval_interval_s: 60.0     # debounce
+  max_evaluations_per_hour: 20  # rate limit
+
+# -- news / sentiment --------------------------------------------------------
+intel:
+  enabled: false
+  feeds: []
+  lookback_minutes: 120
+  max_items: 20
+  request_timeout_s: 10.0
+  use_grok_sentiment: false
+  min_relevance: 0.2
+
+# -- operator alerts ---------------------------------------------------------
+alerts:
+  feishu_webhook: null          # e.g. "https://open.feishu.cn/open-apis/bot/v2/hook/..."
+  telegram_bot_token: null
+  telegram_chat_id: null
+  slack_webhook: null
+  dry_run: true                 # true = only log the alert, never send it
+  notify_on:
+    - decision
+    - fill
+    - risk_block
+    - circuit_breaker
+    - kill_switch
+  timeout_s: 5.0

@@ -1,0 +1,315 @@
+# 运维手册
+
+> 本文档覆盖：怎么跑、怎么观察、怎么停下来、出事了怎么办。
+> 相关：[`INSTALLATION.md`](INSTALLATION.md)、[`RISK_CONTROLS.md`](RISK_CONTROLS.md)。
+
+---
+
+## 1. 运行模式
+
+| 模式 | 命令 | 行情 | 下单去向 | 真实资金 | 需要凭证 |
+| --- | --- | --- | --- | --- | --- |
+| `simulation` | `grokbot simulate ...` | 进程内合成 | 合成 broker | ❌ | 无 |
+| `backtest` | `grokbot backtest --db ...` | 录制数据库 | 合成 broker | ❌ | 无 |
+| `paper` | `grokbot paper --duration 300` | 实时 Binance | 纸面撮合 | ❌ | 行情可达 + `XAI_API_KEY` |
+| `live` | `grokbot live --yes --duration 3600` | 实时 Binance | **真实下单** | ✅ | 上面全部 + `BINANCE_API_KEY`/`SECRET` |
+
+**上线路径**：`simulation` → `backtest` → `paper` → `live`。
+不要跳过 `paper` 阶段。
+
+---
+
+## 2. 启动前自检
+
+```bash
+grokbot doctor --offline
+```
+
+只读、不联网，检查：
+
+| 检查项 | 含义 |
+| --- | --- |
+| `config` | 模式与资金 |
+| `risk-limits` | 风控限额是否通过校验 |
+| `symbols` | 是否配置了交易对 |
+| `grok-api-key` | `XAI_API_KEY` 是否已设置（**只检查存在性，不打印值**） |
+| `grok-model` | 模型 ID |
+| `binance-credentials` | 仅 `live` 模式检查 Binance 凭证 |
+| `kill-switch` | 当前是否处于停止状态 |
+
+加联网检查（会打一次 Binance 行情接口）：
+
+```bash
+grokbot doctor
+```
+
+所有检查项 `ok` 才继续。任一失败都会让整体 `ok: false`。
+
+---
+
+## 3. 纸面交易
+
+```bash
+grokbot paper --duration 300          # 跑 5 分钟
+grokbot paper --iterations 50         # 跑 50 轮
+```
+
+- 行情是真实的 Binance 行情，订单走纸面撮合，不产生任何真实委托。
+- 会真实消耗 token（模型在思考）。
+- 日志落在 `logs/grokbot.log`。
+
+**跑之前先看**：
+
+```bash
+grokbot decide --symbol BTCUSDT   # 只让模型给一个提议，不下单
+```
+
+确认模型的输出符合预期（动作合理、止损方向正确、仓位不夸张）再跑长一点。
+
+---
+
+## 4. 实盘
+
+```bash
+grokbot live --yes --duration 3600
+```
+
+**两道锁**：
+
+1. 启动即校验 `BINANCE_API_KEY` / `BINANCE_API_SECRET` 存在，缺失直接拒绝启动。
+2. CLI 必须带 `--yes`。不带时**退出码 3**，stderr 打印含 "real money" 的警告：
+
+```console
+$ grokbot live
+Live trading moves real money. Re-run with --yes to confirm, after a successful paper-trading run. See docs/OPERATIONS.md.
+$ echo $?
+3
+```
+
+> `--yes` 只是「我确认过要动真钱」，它**不会**放宽任何风控限额。
+> 上线前请先用 `--bankroll` 设成你账户的真实权益，否则仓位测算会失真。
+
+---
+
+## 5. 观察运行状态
+
+### 5.1 心跳日志
+
+每 `monitoring.heartbeat_interval_s`（默认 30 秒）打一行：
+
+```
+heartbeat: equity=1000.00 cash=900.12 positions=1 decisions=14 (degraded 0) orders=3 blocked=2
+```
+
+关键字段：`equity` / `cash` / `positions` / `decisions`（含 degraded 计数）/ `orders` / `blocked`。
+
+**`degraded` 持续增长 = 模型层在持续失败**（超时、鉴权、预算耗尽、解析失败）。
+此时机器人不会下单，但也不会自己恢复。
+
+### 5.2 审计库
+
+```bash
+grokbot decisions --symbol BTCUSDT --limit 20
+```
+
+四张表：
+
+| 表 | 内容 |
+| --- | --- |
+| `decisions` | 每次模型决策：动作、置信度、建议仓位、止损止盈、理由、是否降级、token 用量 |
+| `risk_evaluations` | 每次风控裁定：通过还是被哪条规则拒 |
+| `orders` | 每张订单：client_order_id、数量、价格、状态 |
+| `system_events` | 启动、停止、kill switch 等系统级事件 |
+
+库文件：`monitoring.audit_db_path`（默认 `data/audit.sqlite`，WAL 模式）。
+
+### 5.3 告警
+
+通道：飞书 / Telegram / Slack。
+
+**默认 `dry_run: true`**——只写日志，不发请求。配置完成后先测：
+
+```bash
+grokbot alerts-test --kind decision --message "hello" --severity info
+grokbot alerts-test --kind risk_block --severity critical
+```
+
+确认内容无误后，把 `alerts.dry_run` 改成 `false`（或设 `GROKBOT_DRY_RUN=0`）。
+
+触发事件（`alerts.notify_on`）：
+
+| 事件 | 严重级别 |
+| --- | --- |
+| `decision` | info |
+| `fill` | info |
+| `risk_block` | warning |
+| `circuit_breaker` | critical |
+| `kill_switch` | critical |
+
+---
+
+## 6. 紧急停止
+
+### 6.1 命令行
+
+```bash
+grokbot kill-switch engage --reason "手动止损"
+grokbot kill-switch status
+grokbot kill-switch release
+grokbot kill-switch toggle
+```
+
+### 6.2 直接写文件
+
+文件路径 `monitoring.kill_switch_path`（默认 `data/kill_switch.json`）：
+
+```json
+{"engaged": true, "reason": "manual stop", "timestamp": 1730000000.0}
+```
+
+**为什么用文件**：进程本身可能已经不可靠了。文件开关不依赖进程状态，
+运维可以在任何一台机器上直接写，主循环在下一个轮询周期（默认 2 秒）内生效。
+
+### 6.3 拉起后会发生什么
+
+1. 立刻撤销所有未完成订单（`engine.cancel_all_open()`）。
+2. 记录一条 `system_events` 里的 `kill_switch` 事件。
+3. 发一条 `critical` 级告警。
+4. **所有新订单被拒绝**（规则 `kill_switch`），主循环继续跑但不再下单。
+5. 解除必须由人显式执行 `release`，系统不会自动恢复。
+
+---
+
+## 7. 常见故障与处理
+
+### 7.1 模型一直降级（`degraded` 计数上涨）
+
+按可能性排查：
+
+| 症状 | 检查 | 处理 |
+| --- | --- | --- |
+| `grok-api-key` 失败 | `XAI_API_KEY` 是否设置 | `export XAI_API_KEY=...` |
+| 每次都超时 | `grok.timeout_s` 是否太小、网络延迟 | 调大 `timeout_s`；查 `logs/grokbot.log` 的 `grok decision timed out` |
+| `token budget exhausted` | 每日 token 用量超 `grok.daily_token_budget` | 调大预算，或收紧 `triggers.max_evaluations_per_hour` |
+| 解析失败 | 模型返回了非 JSON | 看日志里的原始响应；确认 `response_format` 被服务端支持 |
+
+`grokbot decide --symbol BTCUSDT` 是最快的诊断手段——它会打印原始提议与失败原因。
+
+### 7.2 没有订单（风控在拒）
+
+查审计库 `risk_evaluations` 表，或日志里的 `risk block [<rule>] <reason>`：
+
+| 规则 | 常见原因 | 处理 |
+| --- | --- | --- |
+| `max_daily_loss` / `max_drawdown` | 当日已亏到阈值 | 这是熔断，**不要**直接调高阈值；先查为什么亏 |
+| `max_total_exposure` | 敞口已满 | 正常，等仓位平掉 |
+| `max_orders_per_minute` / `max_orders_per_day` | 频率超限 | 正常保护 |
+| `min_confidence` | 模型置信度不够 | 正常；想放宽就调 `risk.min_confidence` |
+| `price_out_of_range` / `price_tick` | 价格或精度不合规 | 检查 `size_quantum` 是否匹配交易所 `stepSize` |
+| `duplicate_order` | 重复委托 | 正常保护 |
+| `max_price_deviation` | 价格偏离参考价超 5% | 行情剧烈波动时的正常保护 |
+
+### 7.3 行情陈旧
+
+日志出现 `stale_data`。检查：
+
+- 网络是否可达（`grokbot doctor`）。
+- `market_data.max_staleness_s`（默认 15 秒）是否太短。
+- `market_data.poll_interval_s`（默认 2 秒）是否太慢。
+
+陈旧数据**不会**进模型上下文——这是刻意的，宁可不交易也不拿旧价格下单。
+
+### 7.4 Binance 连不上
+
+`http.py` 的熔断器会在连续 `network.circuit_failure_threshold`（默认 5）次失败后打开，
+之后直接拒绝请求，等待 `network.circuit_reset_s`（默认 30 秒）进入半开状态。
+
+检查：出口网络、代理（`network.proxy`）、地区限制、时间同步。
+
+### 7.5 进程异常退出
+
+主循环对单轮异常是**容错**的：捕获异常 → 记 `trading_cycle` 错误 → 继续下一轮。
+真正会终止进程的是 `KeyboardInterrupt`（Ctrl+C）。
+
+退出时 `shutdown()` 会：撤销所有未完成订单 → 关闭录制库 → 关闭审计库 → 关闭 HTTP 会话。
+
+---
+
+## 8. 优雅停机
+
+| 方式 | 行为 |
+| --- | --- |
+| Ctrl+C | `KeyboardInterrupt` → `shutdown()` → 撤单、关库 |
+| `--duration` 到期 | 循环自然结束 → `shutdown()` |
+| `--iterations` 到期 | 同上 |
+| `grokbot kill-switch engage` | **不退出进程**，只是停止下单；进程继续跑 |
+
+注意：**kill switch 不等于停机**。要真正停机请 Ctrl+C 或设置 `duration`/`iterations`。
+
+---
+
+## 9. 作为系统服务运行
+
+`grokbot` 是一个普通的 Python 程序，可以用任何进程管理器托管。
+
+**Linux（systemd）** 示例：
+
+```ini
+[Unit]
+Description=grokbot trading bot
+After=network-online.target
+
+[Service]
+Type=simple
+User=trader
+WorkingDirectory=/opt/grokbot
+Environment=XAI_API_KEY=...
+Environment=BINANCE_API_KEY=...
+Environment=BINANCE_API_SECRET=...
+Environment=GROKBOT_MODE=paper
+ExecStart=/opt/grokbot/.venv/bin/grokbot paper --duration 3600
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target
+```
+
+**Windows**：用 NSSM 或任务计划程序，把工作目录设为仓库根目录
+（相对路径 `config/config.yaml`、`data/`、`logs/` 都相对于工作目录）。
+
+要点：
+
+1. **工作目录必须是仓库根**，否则相对路径全部失效。
+2. 密钥用服务管理器的环境变量注入，**不要**写进 unit 文件或 `.env` 提交进仓库。
+3. `Restart=on-failure` + `RestartSec` 防止网络抖动导致反复重启风暴。
+4. 如果要跑 `live`，**不要**在 unit 里加 `--yes` 之外还要确认 `GROKBOT_MODE=live` 与账户权益一致。
+
+---
+
+## 10. 备份与数据
+
+| 路径 | 内容 | 建议 |
+| --- | --- | --- |
+| `data/audit.sqlite` | 决策与订单审计 | 每日备份，这是复盘的唯一依据 |
+| `data/marketdata.sqlite` | 行情录制 | 保留，供回测；体积大可定期清理 |
+| `data/kill_switch.json` | 紧急停止状态 | 不需要备份 |
+| `logs/grokbot.log` | 运行日志 | 按需轮转 |
+
+审计库用 WAL 模式，备份时建议用 `sqlite3 data/audit.sqlite ".backup"` 而不是直接复制文件。
+
+---
+
+## 11. 上线检查清单
+
+在动真金白银之前，逐条确认：
+
+- [ ] `grokbot doctor` 全部通过（含联网检查）
+- [ ] `grokbot decide --symbol <你的标的>` 的输出合理
+- [ ] `grokbot paper --duration 1800` 跑满 30 分钟无异常
+- [ ] 审计库里能看到完整的决策、风控裁定与订单记录
+- [ ] `risk.bankroll` 已设为**账户真实权益**
+- [ ] 告警通道已测试过（`alerts-test`），且 `dry_run` 已按需关闭
+- [ ] `grokbot kill-switch engage` 验证过能挡住下单
+- [ ] Binance API key 的**权限范围**符合预期（只现货交易，不提现）
+- [ ] 确认理解：当前**没有人工审批门控**，模型提议会直接进入风控与下单流程

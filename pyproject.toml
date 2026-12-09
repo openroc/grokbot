@@ -1,0 +1,36 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "grokbot"
+version = "1.0.0"
+description = "Grok-driven automated trading bot for Binance with a deterministic risk gateway, simulation, paper and live trading"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+authors = [{ name = "grokbot" }]
+dependencies = [
+    "requests>=2.31",
+    "PyYAML>=6.0",
+]
+
+[project.optional-dependencies]
+# Live trading uses the built-in HMAC-SHA256 Binance REST client - no extra
+# exchange SDK is required.  `dev` pulls in the test tooling.
+dev = ["pytest>=8.0", "pytest-cov>=5.0"]
+
+[project.scripts]
+grokbot = "grokbot.cli:main"
+
+[tool.setuptools]
+package-dir = { "" = "src" }
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
+addopts = "-q"
+filterwarnings = ["ignore::DeprecationWarning"]

@@ -1,0 +1,768 @@
+"""Application wiring and the trading loop.
+
+:class:`TradingApp` assembles the whole system and runs the trading loop:
+
+* market data (Binance order books, klines),
+* the trigger gate that decides *when* the model may think,
+* the Grok decision engine (proposals only),
+* the deterministic risk gateway (guards + risk manager),
+* the execution engine (OMS),
+* the audit store and the operator notifier.
+
+The three modes are strictly separated:
+
+``backtest`` / ``simulation``
+    never open a network connection to an exchange and never talk to the
+    model; they replay recorded or synthetic data (see
+    :mod:`grokbot.simulation.backtest`).
+``paper``
+    trades with live market data against the simulated broker.
+``live``
+    trades with live market data against the exchange; it refuses to start
+    without credentials and without an explicit operator confirmation.
+"""
+from __future__ import annotations
+
+import json
+import threading
+import time
+from dataclasses import dataclass, field
+from decimal import Decimal
+from typing import Any, Callable
+
+from .alerts import Notifier
+from .audit import AIDecisionLog, AuditStore, OrderRecord, RiskEvaluation, SystemEvent
+from .clients.binance import BinanceClient
+from .config import Settings
+from .decision import DecisionEngine, DecisionOutcome, SnapshotBuilder
+from .errors import GrokBotError
+from .execution.broker import Broker
+from .execution.engine import ExecutionEngine, ExecutionResult
+from .execution.live import LiveBroker
+from .execution.paper import PaperBroker
+from .http import ResilientSession
+from .intel.news import NewsAggregator, NewsItem, RssNewsSource
+from .intel.sentiment import SentimentAggregator
+from .killswitch import read_state as read_kill_switch
+from .llm.grok import GrokClient
+from .llm.tools import READ_ONLY_TOOLS, ensure_read_only
+from .logging_setup import configure_logging, context_filter, get_logger
+from .marketdata.collector import MarketDataCollector
+from .marketdata.recorder import MarketDataRecorder
+from .models import MarketSnapshot, OrderBook, Portfolio
+from .monitoring import ErrorMonitor
+from .risk.guards import GuardConfig, GuardSet
+from .risk.manager import RiskManager
+from .triggers import TriggerGate
+
+logger = get_logger("app")
+
+#: How often the news digest is refreshed (seconds).
+NEWS_REFRESH_S = 60.0
+
+
+@dataclass
+class AppStatus:
+    """Snapshot of the running system."""
+
+    mode: str
+    symbols: list[str] = field(default_factory=list)
+    equity: float = 0.0
+    cash: float = 0.0
+    positions: int = 0
+    orders_submitted: int = 0
+    orders_blocked: int = 0
+    risk_blocks: int = 0
+    open_orders: int = 0
+    decisions: int = 0
+    degraded_decisions: int = 0
+    llm_tokens: int = 0
+    kill_switch: bool = False
+    uptime_s: float = 0.0
+    last_error: str = ""
+
+
+class TradingApp:
+    """The trading system."""
+
+    def __init__(
+        self,
+        settings: Settings,
+        *,
+        client: BinanceClient | None = None,
+        broker: Broker | None = None,
+        grok_client: GrokClient | None = None,
+        decision_engine: DecisionEngine | None = None,
+        audit: AuditStore | None = None,
+        notifier: Notifier | None = None,
+        recorder: MarketDataRecorder | None = None,
+        monitor: ErrorMonitor | None = None,
+        news: NewsAggregator | None = None,
+    ) -> None:
+        self.settings = settings
+        self.monitor = monitor or ErrorMonitor(
+            threshold=settings.monitoring.error_threshold,
+            window_s=settings.monitoring.error_window_s,
+            webhook=settings.monitoring.alert_webhook,
+        )
+        self.session = ResilientSession(
+            timeout_s=settings.network.request_timeout_s,
+            max_retries=settings.network.max_retries,
+            backoff_base_s=settings.network.backoff_base_s,
+            backoff_max_s=settings.network.backoff_max_s,
+            rate_limit_per_s=settings.network.rate_limit_per_s,
+            circuit_failure_threshold=settings.network.circuit_failure_threshold,
+            circuit_reset_s=settings.network.circuit_reset_s,
+            proxy=settings.network.proxy,
+            user_agent=settings.network.user_agent,
+        )
+        self.client = client or BinanceClient(settings.network.exchange_host, self.session)
+        self.recorder = recorder
+
+        self.portfolio = Portfolio(cash=Decimal(str(settings.risk.bankroll)))
+        self.risk = RiskManager(settings.risk, self.portfolio)
+        self.guards = GuardSet(
+            GuardConfig(
+                tick_size=Decimal(str(settings.execution.price_tick)),
+                min_size=Decimal(str(settings.risk.min_order_size)),
+                max_size=Decimal(str(settings.risk.max_order_size)),
+                max_price_deviation=Decimal(str(settings.risk.max_price_deviation)),
+                duplicate_window_s=settings.execution.duplicate_window_s,
+                max_open_orders=settings.risk.max_open_orders,
+            )
+        )
+        self.broker = broker or self._build_broker()
+        self.engine = ExecutionEngine(self.broker, self.risk, self.guards, self.monitor, settings)
+
+        # -- intelligence ---------------------------------------------------
+        self.grok = grok_client
+        if self.grok is None and settings.grok.enabled:
+            self.grok = GrokClient(settings.grok, self.session)
+        self.gate = TriggerGate(settings.triggers)
+        self.audit = audit if audit is not None else AuditStore(settings.monitoring.audit_db_path)
+        self.notifier = notifier if notifier is not None else Notifier.from_config(
+            settings.alerts, session=self.session
+        )
+        self.news = news if news is not None else self._build_news()
+        self.sentiment = SentimentAggregator()
+        self.snapshot_builder = SnapshotBuilder(
+            candles_provider=self._candles_for,
+            news_provider=self._news_for,
+            sentiment_provider=self._sentiment_for,
+            candle_limit=settings.market_data.kline_limit,
+        )
+        self.decision_engine = decision_engine
+        if self.decision_engine is None and self.grok is not None:
+            self.decision_engine = DecisionEngine(
+                self.grok,
+                settings.risk,
+                timeout_s=settings.grok.timeout_s,
+                tools=list(READ_ONLY_TOOLS),
+            )
+        ensure_read_only(list(READ_ONLY_TOOLS))
+
+        self.collector: MarketDataCollector | None = None
+        self._started_at = time.time()
+        self._stop = threading.Event()
+        self._last_error = ""
+        self._decisions = 0
+        self._degraded = 0
+        self._protective: dict[str, dict[str, float]] = {}
+        self._news_items: list[NewsItem] = []
+        self._news_fetched_at = 0.0
+        self._last_heartbeat = 0.0
+        self._kill_switch_engaged = False
+
+    # -- construction -------------------------------------------------------
+    def _build_broker(self) -> Broker:
+        """Build the broker for the configured mode."""
+        if self.settings.is_live:
+            if not self.client.has_credentials():
+                raise GrokBotError(
+                    "live trading requires Binance credentials "
+                    "(environment variables BINANCE_API_KEY / BINANCE_API_SECRET)"
+                )
+            return LiveBroker(self.client)
+        return PaperBroker(
+            book_provider=lambda symbol: self.collector.latest(symbol) if self.collector else None,
+            fill_ratio=self.settings.execution.paper_fill_ratio,
+            latency_ms_mean=self.settings.execution.latency_ms_mean,
+            latency_ms_std=self.settings.execution.latency_ms_std,
+            partial_fill_ratio=self.settings.execution.partial_fill_ratio,
+        )
+
+    def _build_news(self) -> NewsAggregator:
+        """Build the news aggregator from the configured feeds."""
+        sources = [
+            RssNewsSource(
+                name=f"feed-{index}",
+                url=url,
+                session=self.session,
+                timeout_s=self.settings.intel.request_timeout_s,
+                symbols=list(self.settings.symbols),
+            )
+            for index, url in enumerate(self.settings.intel.feeds)
+        ]
+        return NewsAggregator(
+            sources,
+            max_items=self.settings.intel.max_items,
+            lookback_minutes=self.settings.intel.lookback_minutes,
+            min_relevance=self.settings.intel.min_relevance,
+        )
+
+    # -- market data --------------------------------------------------------
+    def setup_collector(self, symbols: list[str]) -> MarketDataCollector:
+        """Create the market-data collector for ``symbols``."""
+        self._load_tick_sizes(symbols)
+        self.collector = MarketDataCollector(
+            fetch_books=self._fetch_books,
+            token_ids=symbols,
+            settings=self.settings,
+            recorder=self.recorder if self.settings.market_data.record else None,
+        )
+        return self.collector
+
+    def _fetch_books(self, symbols: list[str]) -> dict[str, OrderBook]:
+        """Fetch the order books of ``symbols``."""
+        return self.client.get_books(symbols, depth=self.settings.market_data.book_depth)
+
+    def _load_tick_sizes(self, symbols: list[str]) -> None:
+        """Remember the exchange tick size per symbol (best effort)."""
+        for symbol in symbols:
+            try:
+                filters = self.client.symbol_filters(symbol)
+            except Exception as exc:  # noqa: BLE001 - keep the configured default
+                logger.warning("could not fetch tick size for %s: %s", symbol, exc)
+                continue
+            tick = filters.get("tick_size") or Decimal(0)
+            if tick > 0:
+                self.guards.set_tick_size(symbol, tick)
+
+    def _candles_for(self, symbol: str) -> list[dict[str, Any]]:
+        """Return the recent candles of ``symbol``."""
+        return self.client.get_klines(
+            symbol,
+            interval=self.settings.market_data.kline_interval,
+            limit=self.settings.market_data.kline_limit,
+        )
+
+    # -- news ---------------------------------------------------------------
+    def _refresh_news(self) -> list[NewsItem]:
+        """Refresh the news digest at most every :data:`NEWS_REFRESH_S` seconds."""
+        if not self.settings.intel.enabled:
+            return []
+        now = time.monotonic()
+        if self._news_items or (now - self._news_fetched_at) < NEWS_REFRESH_S:
+            return self._news_items
+        self._news_fetched_at = now
+        try:
+            self._news_items = self.news.collect()
+        except Exception as exc:  # noqa: BLE001 - news must never break the loop
+            logger.warning("news collection failed: %s", exc)
+            self._news_items = []
+        return self._news_items
+
+    def _news_for(self, symbol: str) -> list[dict[str, Any]]:
+        """Return the relevant news items of ``symbol``."""
+        items = self._refresh_news()
+        if not items:
+            return []
+        relevant = self.news.relevant(items, symbol)
+        return [
+            {
+                "title": item.title,
+                "source": item.source,
+                "url": item.url,
+                "published_at": item.published_at,
+                "score": round(item.score, 3),
+            }
+            for item in relevant[: self.settings.intel.max_items]
+        ]
+
+    def _sentiment_for(self, symbol: str) -> dict[str, Any]:
+        """Return the sentiment summary of ``symbol``."""
+        items = self._refresh_news()
+        if not items:
+            return {}
+        return self.sentiment.summarise(items, symbol)
+
+    # -- trading loop -------------------------------------------------------
+    def step(self) -> list[ExecutionResult]:
+        """Run one trading iteration over the currently cached books."""
+        results: list[ExecutionResult] = []
+        if self.collector is None:
+            return results
+
+        if self._kill_switch_engaged:
+            return results
+
+        books = self.collector.latest_all()
+        for symbol, book in books.items():
+            try:
+                self.collector.require_fresh(symbol)
+            except GrokBotError as exc:
+                self.monitor.record_error("stale_data", str(exc))
+                continue
+
+            snapshot = self.snapshot_builder.build(symbol, book, self.portfolio)
+            if not self._should_evaluate(symbol, snapshot):
+                continue
+
+            outcome = self._decide(symbol, snapshot)
+            self._audit_decision(outcome, snapshot)
+            signal = outcome.signal
+            if signal is None or not signal.is_actionable:
+                continue
+
+            result = self.engine.execute(signal, book=book)
+            results.append(result)
+            self._audit_execution(outcome, result)
+            if result.ok:
+                self._remember_protective_levels(symbol, signal)
+                logger.info("executed: %s", signal.describe())
+            else:
+                logger.info("not executed (%s): %s", result.rule, result.reason)
+                self._notify(
+                    "risk_block",
+                    f"order for {symbol} blocked ({result.rule})",
+                    severity="warning",
+                    fields={"rule": result.rule, "reason": result.reason},
+                )
+
+        results.extend(self._protective_exits(books))
+        self._mark_positions()
+        return results
+
+    def _should_evaluate(self, symbol: str, snapshot: MarketSnapshot) -> bool:
+        """Ask the trigger gate whether the model may think about ``symbol``."""
+        price = float(snapshot.price) if snapshot.price is not None else None
+        atr = snapshot.indicators.get("atr_14")
+        position = self.portfolio.positions.get(symbol)
+        pnl_pct = 0.0
+        if position is not None and position.size != 0 and position.avg_price > 0:
+            mark = float(position.last_mark or snapshot.price or 0)
+            pnl_pct = (mark - float(position.avg_price)) / float(position.avg_price)
+        verdict = self.gate.should_evaluate(
+            symbol,
+            price=price,
+            atr=atr,
+            has_news=bool(snapshot.news),
+            pnl_pct=pnl_pct,
+        )
+        self.gate.note_price(symbol, price)
+        if verdict.triggered:
+            logger.info("trigger for %s: %s (%s)", symbol, verdict.reason, verdict.family)
+            return True
+        return False
+
+    def _decide(self, symbol: str, snapshot: MarketSnapshot) -> DecisionOutcome:
+        """Run one decision cycle for ``symbol``."""
+        self.gate.mark_evaluated(symbol)
+        if self.decision_engine is None:
+            outcome = DecisionOutcome(
+                symbol=symbol,
+                degraded=True,
+                error="the Grok decision engine is disabled",
+            )
+            return outcome
+        return self.decision_engine.decide(symbol, snapshot, self.portfolio)
+
+    def _protective_exits(self, books: dict[str, OrderBook]) -> list[ExecutionResult]:
+        """Close positions that hit the stop-loss or take-profit level."""
+        results: list[ExecutionResult] = []
+        for symbol, levels in list(self._protective.items()):
+            position = self.portfolio.positions.get(symbol)
+            if position is None or position.size == 0:
+                self._protective.pop(symbol, None)
+                continue
+            book = books.get(symbol)
+            if book is None or book.mid is None:
+                continue
+            mark = book.mid
+            stop = levels.get("stop_loss")
+            target = levels.get("take_profit")
+            reason = ""
+            if stop and ((position.size > 0 and mark <= Decimal(str(stop)))
+                         or (position.size < 0 and mark >= Decimal(str(stop)))):
+                reason = f"stop loss hit at {mark} (level {stop})"
+            elif target and ((position.size > 0 and mark >= Decimal(str(target)))
+                             or (position.size < 0 and mark <= Decimal(str(target)))):
+                reason = f"take profit hit at {mark} (level {target})"
+            if not reason:
+                continue
+            from .strategy.base import Action, Signal
+
+            # A protective exit must *cross* the spread: selling a long at the
+            # mid price would rest above the best bid and never fill.
+            exit_price = book.best_bid if position.size > 0 else book.best_ask
+            if exit_price is None:
+                exit_price = mark
+            signal = Signal(
+                action=Action.CLOSE,
+                token_id=symbol,
+                price=exit_price,
+                reason=reason,
+                strategy="protective",
+            )
+            result = self.engine.execute(signal, book=book)
+            results.append(result)
+            self._protective.pop(symbol, None)
+            self._notify(
+                "risk_block",
+                f"protective exit for {symbol}: {reason}",
+                severity="warning",
+                fields={"symbol": symbol, "rule": "protective_exit"},
+            )
+            logger.warning("protective exit for %s: %s", symbol, reason)
+        return results
+
+    def _remember_protective_levels(self, symbol: str, signal: Any) -> None:
+        """Store the stop-loss / take-profit levels of a fresh position."""
+        stop = signal.metadata.get("stop_loss")
+        target = signal.metadata.get("take_profit")
+        if stop is None and target is None:
+            self._protective.pop(symbol, None)
+            return
+        levels: dict[str, float] = {}
+        if stop is not None:
+            levels["stop_loss"] = float(stop)
+        if target is not None:
+            levels["take_profit"] = float(target)
+        self._protective[symbol] = levels
+
+    def _mark_positions(self) -> None:
+        """Mark the open positions to the current mid price."""
+        if self.collector is None:
+            return
+        for symbol, position in self.portfolio.positions.items():
+            book = self.collector.latest(symbol)
+            if book is not None and book.mid is not None:
+                position.last_mark = book.mid
+
+    # -- audit & alerting ---------------------------------------------------
+    def _audit_decision(self, outcome: DecisionOutcome, snapshot: MarketSnapshot) -> None:
+        """Record a decision in the audit store."""
+        self._decisions += 1
+        if outcome.degraded:
+            self._degraded += 1
+        decision = outcome.decision
+        try:
+            self.audit.log_decision(
+                AIDecisionLog(
+                    decision_id=outcome.decision_id,
+                    timestamp=time.time(),
+                    symbol=outcome.symbol,
+                    model_name=self.settings.grok.model,
+                    prompt_version="v1",
+                    input_summary=json.dumps(snapshot.to_context(), default=str)[:4000],
+                    raw_response=json.dumps(decision.to_dict(), default=str) if decision else "",
+                    action=decision.action.value if decision else "DEGRADED",
+                    latency_s=outcome.latency_s,
+                    prompt_tokens=outcome.prompt_tokens,
+                    completion_tokens=outcome.completion_tokens,
+                    trace_id=outcome.decision_id,
+                )
+            )
+        except Exception as exc:  # noqa: BLE001 - auditing must not break the loop
+            logger.warning("could not audit decision: %s", exc)
+
+    def _audit_execution(self, outcome: DecisionOutcome, result: ExecutionResult) -> None:
+        """Record the risk verdict and the order of an execution attempt."""
+        order = result.order
+        symbol = order.token_id if order else outcome.symbol
+        try:
+            self.audit.log_risk(
+                RiskEvaluation(
+                    decision_id=outcome.decision_id,
+                    passed=bool(result.ok),
+                    rejected_reasons=[] if result.ok else [result.rule or result.reason],
+                    approved_qty=float(order.size) if order else 0.0,
+                    approved_leverage=self.settings.risk.max_leverage,
+                )
+            )
+            if order is not None:
+                self.audit.log_order(
+                    OrderRecord(
+                        client_order_id=order.client_order_id,
+                        exchange_order_id=result.ack.exchange_order_id if result.ack else "",
+                        symbol=symbol,
+                        side=order.side.value,
+                        order_type=order.order_type.value,
+                        qty=float(order.size),
+                        price=float(order.price),
+                        status=result.ack.status.value if result.ack else "UNKNOWN",
+                        filled_qty=float(result.filled_size),
+                        avg_fill_price=float(result.ack.avg_price) if result.ack else 0.0,
+                    )
+                )
+        except Exception as exc:  # noqa: BLE001 - auditing must not break the loop
+            logger.warning("could not audit execution: %s", exc)
+
+        if result.ok and result.fills:
+            self._notify(
+                "fill",
+                f"{result.fills[0].side.value} {symbol} filled {result.filled_size}",
+                fields={"symbol": symbol, "size": float(result.filled_size)},
+            )
+
+    def _notify(
+        self,
+        kind: str,
+        message: str,
+        *,
+        severity: str = "info",
+        fields: dict[str, Any] | None = None,
+        title: str = "",
+    ) -> None:
+        """Send an operator alert (never raises)."""
+        try:
+            self.notifier.notify(kind, message, title=title or "grokbot", severity=severity, fields=fields)
+        except Exception as exc:  # noqa: BLE001 - alerting must never break the loop
+            logger.warning("alert delivery failed: %s", exc)
+
+    def _log_event(self, kind: str, message: str, context: dict[str, Any] | None = None) -> None:
+        """Record a system event in the audit store."""
+        try:
+            self.audit.log_event(
+                SystemEvent(
+                    event_id=f"{kind}-{time.time_ns()}",
+                    timestamp=time.time(),
+                    kind=kind,
+                    message=message,
+                    context=dict(context or {}),
+                )
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("could not audit system event: %s", exc)
+
+    # -- kill switch --------------------------------------------------------
+    def _check_kill_switch(self) -> bool:
+        """Return ``True`` when the operator has engaged the kill switch."""
+        state = read_kill_switch(self.settings.monitoring.kill_switch_path)
+        if state.engaged and not self._kill_switch_engaged:
+            self._kill_switch_engaged = True
+            try:
+                cancelled = self.engine.cancel_all_open()
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("could not cancel open orders: %s", exc)
+                cancelled = 0
+            logger.error("kill switch engaged (%s) - %d order(s) cancelled", state.reason, cancelled)
+            self._log_event("kill_switch", state.reason or "kill switch engaged")
+            self._notify(
+                "kill_switch",
+                f"kill switch engaged: {state.reason or 'no reason given'}",
+                severity="critical",
+            )
+        elif not state.engaged and self._kill_switch_engaged:
+            self._kill_switch_engaged = False
+            logger.warning("kill switch released")
+        return state.engaged
+
+    # -- main loop ----------------------------------------------------------
+    def run(self, duration_s: float | None = None, max_iterations: int | None = None) -> AppStatus:
+        """Run the trading loop until the duration/iteration budget is used up."""
+        symbols = [symbol.upper() for symbol in self.settings.symbols]
+        if not symbols:
+            raise GrokBotError("no symbols to trade: set 'symbols' in the configuration")
+        collector = self.setup_collector(symbols)
+        context_filter.set_context(mode=self.settings.mode, symbols=len(symbols))
+        self._log_event(
+            "startup",
+            f"{self.settings.mode} trading started",
+            {"symbols": symbols, "strategy": self.settings.strategy.name},
+        )
+        self._notify(
+            "decision",
+            f"grokbot started in {self.settings.mode} mode for {', '.join(symbols)}",
+            fields={"mode": self.settings.mode, "symbols": symbols},
+        )
+        logger.info(
+            "starting %s trading: %d symbol(s), model=%s, bankroll=%.2f",
+            self.settings.mode,
+            len(symbols),
+            self.settings.grok.model if self.settings.grok.enabled else "disabled",
+            self.settings.risk.bankroll,
+        )
+        deadline = time.time() + duration_s if duration_s else None
+        iterations = 0
+        try:
+            while not self._stop.is_set():
+                if deadline is not None and time.time() >= deadline:
+                    break
+                if max_iterations is not None and iterations >= max_iterations:
+                    break
+                if self._check_kill_switch():
+                    self._stop.wait(self.settings.market_data.poll_interval_s)
+                    iterations += 1
+                    continue
+                try:
+                    collector.poll_once()
+                except GrokBotError as exc:
+                    self._last_error = str(exc)
+                    self.monitor.record_error("market_data", str(exc))
+                    self._stop.wait(self.settings.market_data.poll_interval_s)
+                    iterations += 1
+                    continue
+                try:
+                    self.step()
+                except Exception as exc:  # noqa: BLE001 - one bad cycle must not kill the bot
+                    self._last_error = str(exc)
+                    self.monitor.record_error("trading_cycle", str(exc))
+                    logger.exception("error during trading cycle")
+                iterations += 1
+                self._heartbeat()
+                self._stop.wait(self.settings.market_data.poll_interval_s)
+        except KeyboardInterrupt:
+            logger.warning("interrupted - shutting down")
+        finally:
+            self.shutdown()
+        return self.status()
+
+    def _heartbeat(self) -> None:
+        """Log a periodic status line."""
+        interval = self.settings.monitoring.heartbeat_interval_s
+        now = time.time()
+        if interval <= 0 or (now - self._last_heartbeat) < interval:
+            return
+        self._last_heartbeat = now
+        status = self.status()
+        logger.info(
+            "heartbeat: equity=%.2f cash=%.2f positions=%d decisions=%d (degraded %d) "
+            "orders=%d blocked=%d",
+            status.equity,
+            status.cash,
+            status.positions,
+            status.decisions,
+            status.degraded_decisions,
+            status.orders_submitted,
+            status.orders_blocked,
+        )
+
+    def shutdown(self) -> None:
+        """Cancel open orders and release resources."""
+        try:
+            cancelled = self.engine.cancel_all_open()
+            if cancelled:
+                logger.info("cancelled %d open order(s) on shutdown", cancelled)
+        except Exception:  # noqa: BLE001 - shutdown must not raise
+            logger.exception("error while cancelling open orders")
+        self._log_event("shutdown", "trading loop stopped")
+        if self.recorder is not None:
+            self.recorder.close()
+        try:
+            self.audit.close()
+        except Exception:  # noqa: BLE001
+            logger.exception("error while closing the audit store")
+        self.session.close()
+
+    def stop(self) -> None:
+        """Ask the trading loop to stop."""
+        self._stop.set()
+
+    # -- status -------------------------------------------------------------
+    def status(self) -> AppStatus:
+        """Return a snapshot of the running system."""
+        tokens = 0
+        if self.grok is not None:
+            tokens = int(self.grok.stats.get("total_tokens", 0))
+        return AppStatus(
+            mode=self.settings.mode,
+            symbols=list(self.settings.symbols),
+            equity=float(self.portfolio.equity),
+            cash=float(self.portfolio.cash),
+            positions=len(self.portfolio.positions),
+            orders_submitted=self.engine.stats["submitted"],
+            orders_blocked=self.engine.stats["blocked"],
+            risk_blocks=len(self.risk.blocks),
+            open_orders=len(self.guards.open_orders),
+            decisions=self._decisions,
+            degraded_decisions=self._degraded,
+            llm_tokens=tokens,
+            kill_switch=self._kill_switch_engaged,
+            uptime_s=time.time() - self._started_at,
+            last_error=self._last_error,
+        )
+
+
+def build_app(settings: Settings, **kwargs: Any) -> TradingApp:
+    """Create and configure a :class:`TradingApp`."""
+    configure_logging(
+        level=settings.monitoring.log_level,
+        log_file=settings.monitoring.log_file,
+        json_logs=settings.monitoring.json_logs,
+    )
+    return TradingApp(settings, **kwargs)
+
+
+def doctor(settings: Settings, *, check_network: bool = True) -> dict[str, Any]:
+    """Check the environment and report problems (used by ``grokbot doctor``)."""
+    report: dict[str, Any] = {"checks": [], "ok": True}
+
+    def add(name: str, ok: bool, detail: str) -> None:
+        report["checks"].append({"name": name, "ok": ok, "detail": detail})
+        if not ok:
+            report["ok"] = False
+
+    add("config", True, f"mode={settings.mode}, bankroll={settings.risk.bankroll}")
+    try:
+        settings.risk.validate()
+        add("risk-limits", True, f"max_exposure={settings.risk.max_total_exposure}")
+    except GrokBotError as exc:
+        add("risk-limits", False, str(exc))
+
+    add(
+        "symbols",
+        bool(settings.symbols),
+        ", ".join(settings.symbols) if settings.symbols else "no symbols configured",
+    )
+
+    if settings.grok.enabled:
+        import os
+
+        key = (os.environ.get(settings.grok.api_key_env) or "").strip()
+        add(
+            "grok-api-key",
+            bool(key),
+            f"environment variable '{settings.grok.api_key_env}' "
+            + ("is set" if key else "is not set"),
+        )
+        add("grok-model", bool(settings.grok.model), f"model={settings.grok.model}")
+    else:
+        add("grok-api-key", True, "the Grok decision engine is disabled")
+
+    client = BinanceClient(settings.network.exchange_host)
+    if settings.is_live:
+        add(
+            "binance-credentials",
+            client.has_credentials(),
+            "BINANCE_API_KEY / BINANCE_API_SECRET are set"
+            if client.has_credentials()
+            else "missing BINANCE_API_KEY / BINANCE_API_SECRET",
+        )
+
+    state = read_kill_switch(settings.monitoring.kill_switch_path)
+    add(
+        "kill-switch",
+        not state.engaged,
+        "engaged" if state.engaged else "released",
+    )
+
+    if check_network:
+        session = ResilientSession(
+            timeout_s=settings.network.request_timeout_s,
+            max_retries=1,
+            rate_limit_per_s=settings.network.rate_limit_per_s,
+            proxy=settings.network.proxy,
+        )
+        try:
+            symbol = settings.symbols[0] if settings.symbols else "BTCUSDT"
+            price = client.get_ticker_price(symbol)
+            add("binance-api", True, f"reachable, {symbol} = {price}")
+        except Exception as exc:  # noqa: BLE001 - doctor reports, never raises
+            add("binance-api", False, f"unreachable: {exc}")
+        finally:
+            session.close()
+    return report
+
+
+__all__ = ["TradingApp", "AppStatus", "build_app", "doctor"]
