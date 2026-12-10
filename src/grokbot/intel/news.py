@@ -55,6 +55,23 @@ SYMBOL_ALIASES: Mapping[str, tuple[str, ...]] = {
 }
 
 
+#: Quote currencies stripped from a pair to obtain the bare ticker.
+QUOTE_SUFFIXES: tuple[str, ...] = (
+    "USDT",
+    "BUSD",
+    "USDC",
+    "TUSD",
+    "FDUSD",
+    "USD",
+    "EUR",
+    "BTC",
+    "ETH",
+    "BNB",
+    "TRY",
+    "DAI",
+)
+
+
 @dataclass(frozen=True)
 class NewsItem:
     """A single news/social item."""
@@ -136,6 +153,20 @@ def _mentions(text: str, keywords: Sequence[str]) -> bool:
     return False
 
 
+def _base_ticker(symbol: str) -> str:
+    """Return the bare ticker of ``symbol``.
+
+    ``"BTCUSDT"`` -> ``"BTC"``.  Symbols that are already bare tickers are
+    returned unchanged.  The longest known quote suffix wins so that ``USDT``
+    is stripped before ``USD``.
+    """
+    upper = symbol.strip().upper()
+    for suffix in QUOTE_SUFFIXES:
+        if upper.endswith(suffix) and len(upper) > len(suffix):
+            return upper[: -len(suffix)]
+    return upper
+
+
 def _symbol_keywords(symbol: str) -> tuple[str, ...]:
     """Return the searchable keywords derived from ``symbol``."""
     cleaned = symbol.strip()
@@ -143,7 +174,11 @@ def _symbol_keywords(symbol: str) -> tuple[str, ...]:
         return ()
     keywords = [cleaned]
     upper = cleaned.upper()
-    keywords.extend(SYMBOL_ALIASES.get(upper, ()))
+    base = _base_ticker(cleaned)
+    if base != upper:
+        keywords.append(base)
+    aliases = SYMBOL_ALIASES.get(base) or SYMBOL_ALIASES.get(upper, ())
+    keywords.extend(aliases)
     seen: dict[str, None] = {}
     for keyword in keywords:
         seen.setdefault(keyword.lower(), None)

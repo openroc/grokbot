@@ -79,18 +79,36 @@ def stop_on_correct_side(action: Action, price: Decimal, stop_loss: float | None
     return True
 
 
-def size_weight(suggested_position_pct: float, risk: RiskConfig) -> float:
-    """Map the suggested position size onto the risk budget.
+def take_profit_on_correct_side(action: Action, price: Decimal, take_profit: float | None) -> bool:
+    """Check that the proposed take profit is reachable in the trade direction.
 
-    ``suggested_position_pct`` is a fraction of the bankroll; the risk
-    manager sizes an order as a fraction of the per-trade risk budget.
-    The conversion therefore divides by the per-market exposure cap, so a
-    proposal of "10% of the bankroll" uses exactly the headroom that the
-    cap allows - and never more.
+    A take profit on the wrong side of the entry price is not a profit target
+    at all - it would close the position as soon as the market moves against
+    the trade, which is a stop loss wearing the wrong label.
     """
-    cap = max(float(risk.max_position_per_market), 1e-9)
-    weight = float(suggested_position_pct) / cap
-    return max(0.0, min(1.0, weight))
+    if take_profit is None:
+        return True
+    target = Decimal(str(take_profit))
+    if action is Action.BUY:
+        return target > price
+    if action is Action.SELL:
+        return target < price
+    return True
+
+
+def size_weight(suggested_position_pct: float, risk: RiskConfig) -> float:
+    """Map the suggested position size onto the order size.
+
+    ``suggested_position_pct`` is a fraction of the **bankroll** (the schema
+    and the system prompt both say so), so it is used directly: a proposal of
+    "10% of the bankroll" asks for a notional of ``equity * 0.10``.
+
+    The per-market exposure cap (``risk.max_position_per_market``) is *not*
+    folded into this number - it is an independent hard limit that the risk
+    manager enforces on the resulting order.
+    """
+    del risk  # the cap is enforced by the risk manager, not by the weight
+    return max(0.0, min(1.0, float(suggested_position_pct)))
 
 
 def hold_signal(
@@ -146,6 +164,13 @@ def screen_decision(
         return hold_signal(
             symbol,
             f"stop loss {decision.stop_loss} is on the wrong side of price {price}",
+            decision,
+        )
+
+    if not take_profit_on_correct_side(action, price, decision.take_profit):
+        return hold_signal(
+            symbol,
+            f"take profit {decision.take_profit} is on the wrong side of price {price}",
             decision,
         )
 
@@ -276,12 +301,21 @@ class DecisionEngine:
         timeout_s: float | None = None,
         news_provider: Callable[[str], Sequence[Mapping[str, Any]]] | None = None,
         tools: list[dict[str, Any]] | None = None,
+        tool_handlers: (
+            Callable[[str], Mapping[str, Callable[[dict[str, Any]], Any]]]
+            | Mapping[str, Callable[[dict[str, Any]], Any]]
+            | None
+        ) = None,
     ) -> None:
         self.client = client
         self.risk = risk
         self.timeout_s = timeout_s if timeout_s is not None else client.config.timeout_s
         self.news_provider = news_provider
         self.tools = tools
+        #: Read-only tool handlers offered to the model.  Either a mapping or
+        #: a factory that builds one per symbol (the handlers need to know
+        #: which symbol the model is currently thinking about).
+        self.tool_handlers = tool_handlers
 
     # -- public API --------------------------------------------------------
     def decide(
@@ -296,11 +330,13 @@ class DecisionEngine:
         """
         started = time.monotonic()
         news = [dict(item) for item in (snapshot.news or [])]
+        handlers = self._resolve_handlers(symbol)
         request = DecisionRequest(
             symbol=symbol,
             context=self._context(snapshot, portfolio),
             news=news,
             tools=self.tools,
+            handlers=handlers or None,
         )
         result = self._call(request)
         outcome = DecisionOutcome(
@@ -328,6 +364,20 @@ class DecisionEngine:
         return screen_decision(decision, snapshot, self.risk)
 
     # -- internals ---------------------------------------------------------
+    def _resolve_handlers(
+        self, symbol: str
+    ) -> Mapping[str, Callable[[dict[str, Any]], Any]]:
+        """Return the read-only tool handlers for ``symbol``."""
+        if self.tool_handlers is None:
+            return {}
+        if callable(self.tool_handlers):
+            try:
+                return self.tool_handlers(symbol)
+            except Exception as exc:  # noqa: BLE001 - a broken handler set is not fatal
+                logger.warning("could not build the tool handlers for %s: %s", symbol, exc)
+                return {}
+        return self.tool_handlers
+
     def _call(self, request: DecisionRequest) -> DecisionResult:
         """Call the model with a hard timeout."""
         if self.timeout_s <= 0:
@@ -374,6 +424,7 @@ class DecisionEngine:
     _map_action = staticmethod(map_action)
     _reference_price = staticmethod(reference_price)
     _stop_on_correct_side = staticmethod(stop_on_correct_side)
+    _take_profit_on_correct_side = staticmethod(take_profit_on_correct_side)
 
     def _size_weight(self, suggested_position_pct: float) -> float:
         """Map the suggested position size onto the risk budget."""
@@ -402,4 +453,5 @@ __all__ = [
     "screen_decision",
     "size_weight",
     "stop_on_correct_side",
+    "take_profit_on_correct_side",
 ]

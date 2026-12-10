@@ -1,38 +1,42 @@
-# grokbot — Grok 驱动的自动化交易机器人
+# grokbot — a Grok-driven automated trading bot
 
-`grokbot` 是一个**风险优先**的自动化交易系统：xAI 的 Grok 负责语义推理与舆情洞察，
-只输出「提议」；**确定性代码**负责校验、定价、下单、审计与熔断。
+`grokbot` is a **risk-first** automated trading system: xAI's Grok handles semantic
+reasoning and news insight and produces **proposals** only; **deterministic code**
+is responsible for validation, pricing, order placement, auditing and circuit
+breaking.
 
-核心设计目标不是追求激进的收益，而是 **fail-closed**：任何无法证明安全的订单都会被
-以具名规则拒绝（而不是被静默缩量），每一次拒绝、每一次决策、每一张订单都会落库可查。
+The core design goal is not aggressive returns but **fail-closed** behaviour: any
+order whose safety cannot be proven is rejected with a *named* rule (rather than
+silently shrunk), and every rejection, every decision and every order is written to
+an auditable store.
 
 ```
-Grok(xAI)  ──提议──▶  确定性筛查  ──▶  风控网关  ──▶  OMS/执行  ──▶  审计 + 告警
-  只读工具        置信度/止损/符号      仓位/敞口/熔断    幂等/重试     SQLite + 飞书
+Grok(xAI)  ──proposal──▶  deterministic screen  ──▶  risk gateway  ──▶  OMS/execution  ──▶  audit + alerts
+  read-only tools      confidence/stop/symbol        size/exposure/circuit    idempotent/retry    SQLite + Feishu
 ```
 
 ---
 
-## 它解决什么
+## What it does
 
-| 能力 | 位置 |
+| Capability | Location |
 | --- | --- |
-| 行情采集（Binance 现货深度、ticker、K 线、交易对规则） | `src/grokbot/clients/binance.py`、`src/grokbot/marketdata/` |
-| 技术指标（SMA/EMA/RSI/MACD/ATR/量能 z-score/已实现波动） | `src/grokbot/features/indicators.py` |
-| 舆情与情绪（RSS 抓取、相关度、词典情绪打分） | `src/grokbot/intel/` |
-| Grok 决策引擎（严格 JSON Schema、只读工具、硬超时降级） | `src/grokbot/llm/`、`src/grokbot/decision.py` |
-| 触发门控（定时 + 价格 + ATR + 新闻 + 持仓 P&L，去抖与限流） | `src/grokbot/triggers.py` |
-| 确定性风控网关（两层：组合级限额 + 下单前守卫） | `src/grokbot/risk/` |
-| OMS / 执行引擎（幂等 client_order_id、部分成交、重试） | `src/grokbot/execution/` |
-| 审计（决策、风控裁定、订单、系统事件 → SQLite） | `src/grokbot/audit.py` |
-| 告警（飞书 / Telegram / Slack，默认 dry-run） | `src/grokbot/alerts.py` |
-| 紧急停止（文件式 kill switch，一个轮询周期内生效） | `src/grokbot/killswitch.py` |
-| 回测 / 合成仿真 / **决策回放** | `src/grokbot/simulation/` |
-| 命令行入口（12 个子命令） | `src/grokbot/cli.py` |
+| Market data collection (Binance spot depth, ticker, klines, symbol rules) | `src/grokbot/clients/binance.py`, `src/grokbot/marketdata/` |
+| Technical indicators (SMA/EMA/RSI/MACD/ATR/volume z-score/realised volatility) | `src/grokbot/features/indicators.py` |
+| News and sentiment (RSS fetching, relevance scoring, dictionary sentiment) | `src/grokbot/intel/` |
+| Grok decision engine (strict JSON Schema, read-only tools, hard-timeout degradation) | `src/grokbot/llm/`, `src/grokbot/decision.py` |
+| Trigger gate (timed + price + ATR + news + position P&L, with debounce and rate limiting) | `src/grokbot/triggers.py` |
+| Deterministic risk gateway (two layers: portfolio-level limits + pre-order guards) | `src/grokbot/risk/` |
+| OMS / execution engine (idempotent client_order_id, partial fills, retries) | `src/grokbot/execution/` |
+| Auditing (decisions, risk verdicts, orders, system events → SQLite) | `src/grokbot/audit.py` |
+| Alerting (Feishu / Telegram / Slack, dry-run by default) | `src/grokbot/alerts.py` |
+| Emergency stop (file-based kill switch, effective within one polling cycle) | `src/grokbot/killswitch.py` |
+| Backtesting / synthetic simulation / **decision replay** | `src/grokbot/simulation/` |
+| Command line entry point (12 subcommands) | `src/grokbot/cli.py` |
 
 ---
 
-## 快速开始
+## Quick start
 
 ```bash
 python -m venv .venv
@@ -42,169 +46,193 @@ python -m venv .venv
 source .venv/bin/activate
 
 pip install -r requirements.txt
-pip install -e .            # 安装 `grokbot` 命令
+pip install -e .            # installs the `grokbot` command
 
-# 1. 只读自检（不联网）
+# 1. Read-only self-check (no network)
 grokbot doctor --offline
 
-# 2. 可复现的合成仿真
+# 2. Reproducible synthetic simulation
 grokbot simulate --scenario calm --seed 42 --steps 400
 
-# 3. 纸面交易（需要行情连通性 + XAI_API_KEY）
+# 3. Paper trading (needs market connectivity + XAI_API_KEY)
 $env:XAI_API_KEY = "xai-..."
 grokbot paper --duration 300
 ```
 
-完整步骤见 [`docs/INSTALLATION.md`](docs/INSTALLATION.md)。
+Full instructions: [`docs/INSTALLATION.md`](docs/INSTALLATION.md).
 
 ---
 
-## 包结构
+## Package layout
 
 ```
 src/grokbot/
-├── app.py              # TradingApp：装配全部组件并驱动交易主循环
-├── cli.py              # `grokbot` 命令行接口
-├── config.py           # YAML + 环境变量配置模型，加载即校验
-├── decision.py         # 快照构建 → Grok 提议 → 确定性筛查
-├── triggers.py         # 触发门控：什么时候允许模型思考
-├── killswitch.py       # 文件式紧急停止
-├── alerts.py           # 飞书 / Telegram / Slack 通知
-├── audit.py            # SQLite 审计库（4 张表）
-├── errors.py           # 异常层次（GrokBotError → ApiError / RiskViolation / ...）
-├── http.py             # ResilientSession：限速、重试退避、熔断
-├── logging_setup.py    # 结构化日志、上下文过滤器、JSON 日志
+├── app.py              # TradingApp: assembles every component and drives the trading loop
+├── cli.py              # the `grokbot` command line interface
+├── config.py           # YAML + environment variable configuration model, validated on load
+├── decision.py         # snapshot building → Grok proposal → deterministic screening
+├── triggers.py         # trigger gate: when the model is allowed to think
+├── killswitch.py       # file-based emergency stop
+├── alerts.py           # Feishu / Telegram / Slack notifications
+├── audit.py            # SQLite audit store (4 tables)
+├── errors.py           # exception hierarchy (GrokBotError → ApiError / RiskViolation / ...)
+├── http.py             # ResilientSession: rate limiting, retry backoff, circuit breaker
+├── logging_setup.py    # structured logging, context filter, JSON logs
 ├── models.py           # OrderBook / Order / Fill / Position / Portfolio / MarketSnapshot
-├── monitoring.py       # ErrorMonitor：滑动错误窗口与告警
+├── monitoring.py       # ErrorMonitor: sliding error window and alerting
 ├── clients/
-│   └── binance.py      # Binance REST 客户端（HMAC-SHA256 签名）
+│   └── binance.py      # Binance REST client (HMAC-SHA256 signing)
 ├── llm/
-│   ├── schema.py       # 决策 JSON Schema 与解析
-│   ├── grok.py         # xAI 客户端（chat / decide / tool loop / token 预算）
-│   ├── prompts.py      # 提示词装配与上下文裁剪
-│   └── tools.py        # 只读工具白名单 + ensure_read_only 守卫
+│   ├── schema.py       # decision JSON Schema and parsing
+│   ├── grok.py         # xAI client (chat / decide / tool loop / token budget)
+│   ├── prompts.py      # prompt assembly and context trimming
+│   └── tools.py        # read-only tool allow-list + ensure_read_only guard
 ├── features/
-│   └── indicators.py   # 纯标准库技术指标
+│   └── indicators.py   # pure standard-library technical indicators
 ├── intel/
-│   ├── news.py         # RSS 源、相关度打分、去重
-│   └── sentiment.py    # 词典情绪打分与汇总
+│   ├── news.py         # RSS sources, relevance scoring, de-duplication
+│   └── sentiment.py    # dictionary sentiment scoring and aggregation
 ├── marketdata/
-│   ├── collector.py    # 轮询采集器（含陈旧数据检测）
-│   └── recorder.py     # SQLite 行情录制，供回测
+│   ├── collector.py    # polling collector (with stale-data detection)
+│   └── recorder.py     # SQLite market-data recorder, used for backtests
 ├── strategy/
-│   ├── base.py         # Strategy 协议、Signal、Action
+│   ├── base.py         # Strategy protocol, Signal, Action
 │   ├── grok_strategy.py# GrokStrategy / RecordedDecisionStrategy
-│   └── strategies.py   # order_book_imbalance / momentum / grok / grok_replay 注册表
+│   └── strategies.py   # order_book_imbalance / momentum / grok / grok_replay registry
 ├── risk/
-│   ├── manager.py      # 组合级限额、仓位测算、日亏/回撤熔断
-│   └── guards.py       # 下单前守卫（kill switch、去重、价带、数量）
+│   ├── manager.py      # portfolio limits, position sizing, daily-loss/drawdown circuit breakers
+│   └── guards.py       # pre-order guards (kill switch, duplicates, price band, quantity)
 ├── execution/
-│   ├── broker.py       # Broker 协议、OrderAck、OrderState
-│   ├── engine.py       # 安全链：Signal → 定量 → 守卫 → 限额 → 幂等下单
-│   ├── paper.py        # 纸面撮合（限价正确成交、部分成交）
-│   └── live.py         # 真实下单（Binance）
+│   ├── broker.py       # Broker protocol, OrderAck, OrderState
+│   ├── engine.py       # safety chain: Signal → sizing → guards → limits → idempotent order
+│   ├── paper.py        # paper matching (correct limit-price fills, partial fills)
+│   └── live.py         # real order placement (Binance)
 └── simulation/
-    ├── synthetic.py    # 种子化合成行情（4 个场景）
-    ├── backtest.py     # 复用 strategy → risk → engine → broker
-    ├── replay.py       # 回放**已记录的模型决策**
-    └── metrics.py      # 收益、回撤、Sharpe、Sortino、胜率
+    ├── synthetic.py    # seeded synthetic market data (4 scenarios)
+    ├── backtest.py     # reuses strategy → risk → engine → broker
+    ├── replay.py       # replays **recorded model decisions**
+    └── metrics.py      # returns, drawdown, Sharpe, Sortino, win rate
 ```
 
 ---
 
-## 一次交易是怎么发生的
+## How a trade happens
 
 ```
-行情轮询 → 触发门控 → Grok 提议 → 确定性筛查 → 风控网关 → OMS → 成交 → 审计 + 告警
-             │            │            │           │          │
-             去抖/限流     硬超时降级   具名拒绝    幂等重试    SQLite
+market poll → trigger gate → Grok proposal → deterministic screen → risk gateway → OMS → fill → audit + alert
+             │              │              │              │           │
+             debounce/limit  hard timeout  named rejection  idempotent retry  SQLite
 ```
 
-1. **触发门控**（`triggers.py`）：五类触发（定时/价格/ATR/新闻/持仓 P&L）任一命中才允许调用模型，
-   再叠加去抖（每 symbol 最小间隔）与每小时评测次数上限。模型很贵也很慢，不该每个 tick 都叫它。
-2. **Grok 提议**（`llm/grok.py`）：走 xAI 兼容的 `POST /v1/chat/completions`，带
-   `response_format=json_schema` 强制结构化输出。**任何失败（超时、HTTP 错误、JSON 非法、
-   预算耗尽）都降级为 HOLD，绝不阻断主循环**。超时用独立线程硬超时（默认 30s）。
-3. **确定性筛查**（`decision.py::screen_decision`）：符号必须匹配、置信度 ≥ `min_confidence`、
-   方向性动作必须带止损、止损必须在价格正确一侧、仓位权重按 `max_position_per_market` 折算。
-   任何一条不过 → HOLD，并带具名拒绝原因。
-4. **风控网关**（`risk/`）：组合级限额（日亏、回撤、总敞口、单市场敞口、下单频率）+ 下单前守卫
-   （kill switch、挂单数、去重窗口、绝对价带、tick 对齐、数量上下限）。两层都是 fail-closed。
-5. **执行**（`execution/`）：稳定 `client_order_id` 保证重试幂等；只在瞬时错误上重试；
-   连续失败触发 kill switch。
-6. **保护性平仓**（`app.py::_protective_exits`）：模型给出的 stop_loss / take_profit 会被记为保护价位，
-   命中即强制平仓；平仓价必须**穿越价差**（多头用 bid、空头用 ask），否则挂单不成交。
+1. **Trigger gate** (`triggers.py`): the model is only called when one of five trigger
+   families fires (timed / price / ATR / news / position P&L), combined with a debounce
+   (minimum interval per symbol) and a per-hour evaluation cap. The model is expensive
+   and slow; it should not run on every tick.
+2. **Grok proposal** (`llm/grok.py`): a call to the xAI-compatible
+   `POST /v1/chat/completions` with `response_format=json_schema` to force structured
+   output. **Any failure (timeout, HTTP error, invalid JSON, exhausted budget) degrades
+   to HOLD and never blocks the main loop.** The timeout is a hard timeout enforced on a
+   separate thread (30 s by default).
+3. **Deterministic screen** (`decision.py::screen_decision`): the symbol must match,
+   confidence must be ≥ `min_confidence`, a directional action must carry a stop loss,
+   the stop loss must sit on the correct side of the price, the take profit must be
+   reachable in the trade direction, and the proposed position percentage is used
+   directly as a fraction of the bankroll. Any failed check → HOLD with a named
+   rejection reason.
+4. **Risk gateway** (`risk/`): portfolio-level limits (daily loss, drawdown, total
+   exposure, per-market exposure, order frequency) plus pre-order guards (kill switch,
+   open-order count, duplicate window, absolute price band, tick alignment, quantity
+   bounds) and a gross-notional leverage check. Both layers fail closed.
+5. **Execution** (`execution/`): a stable `client_order_id` makes retries idempotent;
+   only transient errors are retried; consecutive failures trip the kill switch.
+   Fill collection is non-blocking — resting orders are polled on later cycles and
+   cancelled once `execution.order_timeout_s` elapses.
+6. **Protective exits** (`app.py::_protective_exits`): the model's stop loss / take
+   profit are remembered as protective levels and force a close when hit; the close
+   price must **cross the spread** (bid for longs, ask for shorts) or the order would
+   rest and never fill. A portfolio-level `stop_loss_pct` check closes positions whose
+   unrealised loss exceeds the configured fraction of equity.
 
-> **实盘与回放同源**：在线引擎和回放共用同一个模块级 `screen_decision()`，
-> 所以 `grokbot replay` 复现的就是实盘当时真正做的判定，而不是另一套近似逻辑。
+> **Live and replay share one implementation**: the online engine and the replay use the
+> same module-level `screen_decision()`, so `grokbot replay` reproduces exactly the
+> judgement that was made live — not a second, approximate logic path.
 
 ---
 
-## 命令参考
+## Command reference
 
-| 命令 | 用途 |
+| Command | Purpose |
 | --- | --- |
-| `grokbot doctor [--offline]` | 配置、风控限额、API key、kill switch、连通性自检 |
-| `grokbot symbols [--symbol X]` | 列出交易所可交易对及 tick size |
-| `grokbot book --symbol BTCUSDT` | 打印盘口（中间价、价差、失衡、前 10 档） |
-| `grokbot decide --symbol BTCUSDT` | 让模型给一个提议，展示筛查结果与 token 用量 |
-| `grokbot simulate --scenario S --seed N --steps N` | 可复现合成仿真 |
-| `grokbot backtest --db <sqlite>` | 回放已录制行情 |
-| `grokbot replay [--decisions f.json] [--db f.sqlite]` | 回放**已记录的模型决策**，不消耗 token |
-| `grokbot paper --duration 300` | 用实时行情做纸面交易 |
-| `grokbot live --yes --duration 3600` | 实盘（真实资金） |
-| `grokbot alerts-test [--severity warning]` | 发一条测试告警 |
-| `grokbot kill-switch {status\|engage\|release\|toggle}` | 紧急停止的查看/拉起/解除 |
-| `grokbot decisions [--symbol X] [--limit N]` | 查看审计库里的模型决策 |
+| `grokbot doctor [--offline]` | Self-check of config, risk limits, API key, kill switch and connectivity |
+| `grokbot symbols [--symbol X]` | List tradable pairs and their tick size |
+| `grokbot book --symbol BTCUSDT` | Print the order book (mid, spread, imbalance, top 10 levels) |
+| `grokbot decide --symbol BTCUSDT` | Ask the model for a proposal and show the screening result and token usage |
+| `grokbot simulate --scenario S --seed N --steps N` | Reproducible synthetic simulation |
+| `grokbot backtest --db <sqlite>` | Replay recorded market data |
+| `grokbot replay [--decisions f.json] [--db f.sqlite]` | Replay **recorded model decisions**, consuming no tokens |
+| `grokbot paper --duration 300` | Paper trading against live market data |
+| `grokbot live --yes --duration 3600` | Live trading (real money) |
+| `grokbot alerts-test [--severity warning]` | Send a test alert |
+| `grokbot kill-switch {status\|engage\|release\|toggle}` | Inspect / engage / release the emergency stop |
+| `grokbot decisions [--symbol X] [--limit N]` | Show the model decisions stored in the audit store |
 
-`grokbot live` 不带 `--yes` 会拒绝执行，退出码 3，并在 stderr 打印 "real money" 警告。
+`grokbot live` refuses to run without `--yes`, exits with code 3 and prints a
+"real money" warning on stderr.
 
 ---
 
-## 测试与验证
+## Tests and verification
 
 ```bash
-python -m pytest -q          # 249 个用例
-python scripts/verify.py     # 测试 + 多场景仿真 + 确定性校验
+python -m pytest -q          # the full unit-test suite
+python scripts/verify.py     # tests + multi-scenario simulation + determinism check
 ```
 
-`scripts/verify.py` 输出 `artifacts/test_report.md` 与 `artifacts/test_results.json`。
-相同种子始终产生逐字节一致的输出，报告中记录仿真输出的 SHA-256 前缀，方便第三方 diff。
+`scripts/verify.py` writes `artifacts/test_report.md` and `artifacts/test_results.json`.
+The same seed always produces byte-identical output, and the report records the SHA-256
+prefix of the simulation output so that a third party can diff it.
 
-见 [`docs/TESTING.md`](docs/TESTING.md)。
+See [`docs/TESTING.md`](docs/TESTING.md).
 
 ---
 
-## 文档
+## Documentation
 
-| 文档 | 内容 |
+| Document | Contents |
 | --- | --- |
-| [`docs/INSTALLATION.md`](docs/INSTALLATION.md) | 安装、配置、验证、启动 |
-| [`docs/CONFIGURATION.md`](docs/CONFIGURATION.md) | 全部配置键与环境变量 |
-| [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) | 组件、数据流、扩展点 |
-| [`docs/GROK_INTEGRATION.md`](docs/GROK_INTEGRATION.md) | 模型层细节：提示词、Schema、工具、超时与预算 |
-| [`docs/RISK_CONTROLS.md`](docs/RISK_CONTROLS.md) | 每一条限额、触发与恢复规则 |
-| [`docs/OPERATIONS.md`](docs/OPERATIONS.md) | 纸面/实盘运行、监控、kill switch |
-| [`docs/TESTING.md`](docs/TESTING.md) | 测试套件、仿真、确定性、边界 |
+| [`docs/INSTALLATION.md`](docs/INSTALLATION.md) | Installation, configuration, verification, startup |
+| [`docs/CONFIGURATION.md`](docs/CONFIGURATION.md) | Every configuration key and environment variable |
+| [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) | Components, data flow, extension points |
+| [`docs/GROK_INTEGRATION.md`](docs/GROK_INTEGRATION.md) | Model layer details: prompts, schema, tools, timeout and budget |
+| [`docs/RISK_CONTROLS.md`](docs/RISK_CONTROLS.md) | Every limit, its trigger and its recovery rule |
+| [`docs/OPERATIONS.md`](docs/OPERATIONS.md) | Running in paper/live mode, monitoring, kill switch |
+| [`docs/TESTING.md`](docs/TESTING.md) | Test suite, simulation, determinism, edge cases |
 
 ---
 
-## 状态与已知限制
+## Status and known limitations
 
-- **验证是在离线环境完成的。** 构建该系统的机器无法访问 `api.x.ai` 与 `api.binance.com`，
-  因此 **真实连通性、`paper` / `live` 端到端运行均未经验证**。所有外部依赖路径都由
-  假 transport / 假 session 的单元测试覆盖，仿真结果来自进程内生成的合成行情。
-  在动真金白银之前，请在一台有连通性的主机上跑 `grokbot doctor`、`grokbot paper` 和
-  `grokbot simulate` 并自行核对数字。
-- **模型只有建议权。** 所有仓位、杠杆、熔断、频率限制都在确定性代码里，模型无法绕过。
-  模型给出的置信度只作为一道额外的过滤门槛。
-- **默认配置偏保守**：单笔风险 1%、单市场敞口 25%、总敞口 60%、日亏熔断 3%、
-  回撤熔断 10%、强制要求止损、最低置信度 0.55。
-- **现货、无杠杆**：`max_leverage` 默认为 1.0。
-- **PRD 第 9 节的三项待定细节**（目标市场/品种、交易风格与周期、技术栈与交互方式）
-  目前按默认假设实现：**加密货币（Binance 现货）+ 波段/日内 + Python + 飞书告警 + 自研回测引擎**。
-  详见 [`docs/CONFIGURATION.md`](docs/CONFIGURATION.md) 顶部说明。
-- **尚未实现的可选增强**：Discord 告警通道、人工审批门控、撤单重挂（reprice）、对账（reconciliation）流程。
+- **Verification was performed offline.** The machine that built this system cannot
+  reach `api.x.ai` or `api.binance.com`, so **real connectivity and end-to-end `paper` /
+  `live` runs are unverified**. Every path that touches an external dependency is
+  covered by unit tests with fake transports / fake sessions, and the simulation
+  results come from in-process synthetic market data. Before risking real money, run
+  `grokbot doctor`, `grokbot paper` and `grokbot simulate` on a host with connectivity
+  and check the numbers yourself.
+- **The model only advises.** Position sizing, leverage, circuit breakers and rate
+  limits all live in deterministic code and cannot be bypassed by the model. The
+  confidence reported by the model is merely one extra filter threshold.
+- **The defaults are conservative**: 1% risk per trade, 25% exposure per market, 60%
+  total exposure, a 3% daily-loss circuit breaker, a 10% drawdown circuit breaker,
+  mandatory stop losses and a minimum confidence of 0.55.
+- **Spot only, no leverage**: `max_leverage` defaults to 1.0.
+- **Three open details in section 9 of the PRD** (target market/instruments, trading
+  style and timeframe, technology stack and interaction model) are currently
+  implemented against these default assumptions: **cryptocurrency (Binance spot) +
+  swing/intraday + Python + Feishu alerts + a self-built backtest engine**. See the
+  note at the top of [`docs/CONFIGURATION.md`](docs/CONFIGURATION.md).
+- **Optional enhancements that are not implemented**: a Discord alert channel, manual
+  approval gating, cancel-and-reprice, and a reconciliation workflow.
 
 ## License
 

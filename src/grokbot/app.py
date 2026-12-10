@@ -26,9 +26,11 @@ from __future__ import annotations
 import json
 import threading
 import time
+from collections import deque
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from decimal import Decimal
-from typing import Any, Callable
+from typing import Any, Callable, Mapping
 
 from .alerts import Notifier
 from .audit import AIDecisionLog, AuditStore, OrderRecord, RiskEvaluation, SystemEvent
@@ -45,7 +47,7 @@ from .intel.news import NewsAggregator, NewsItem, RssNewsSource
 from .intel.sentiment import SentimentAggregator
 from .killswitch import read_state as read_kill_switch
 from .llm.grok import GrokClient
-from .llm.tools import READ_ONLY_TOOLS, ensure_read_only
+from .llm.tools import READ_ONLY_TOOLS, ToolRegistry, ensure_read_only
 from .logging_setup import configure_logging, context_filter, get_logger
 from .marketdata.collector import MarketDataCollector
 from .marketdata.recorder import MarketDataRecorder
@@ -53,6 +55,7 @@ from .models import MarketSnapshot, OrderBook, Portfolio
 from .monitoring import ErrorMonitor
 from .risk.guards import GuardConfig, GuardSet
 from .risk.manager import RiskManager
+from .strategy.base import Action, Signal
 from .triggers import TriggerGate
 
 logger = get_logger("app")
@@ -132,7 +135,18 @@ class TradingApp:
             )
         )
         self.broker = broker or self._build_broker()
-        self.engine = ExecutionEngine(self.broker, self.risk, self.guards, self.monitor, settings)
+        # The engine never blocks the trading loop.  In live mode an accepted
+        # order that does not fill immediately stays open and its fills are
+        # collected asynchronously by ``poll_open_fills``; in paper mode the
+        # order is pulled straight away.
+        self.engine = ExecutionEngine(
+            self.broker,
+            self.risk,
+            self.guards,
+            self.monitor,
+            settings,
+            wait_for_fills=settings.is_live,
+        )
 
         # -- intelligence ---------------------------------------------------
         self.grok = grok_client
@@ -158,6 +172,7 @@ class TradingApp:
                 settings.risk,
                 timeout_s=settings.grok.timeout_s,
                 tools=list(READ_ONLY_TOOLS),
+                tool_handlers=self._tool_handlers,
             )
         ensure_read_only(list(READ_ONLY_TOOLS))
 
@@ -172,6 +187,15 @@ class TradingApp:
         self._news_fetched_at = 0.0
         self._last_heartbeat = 0.0
         self._kill_switch_engaged = False
+        #: Per-symbol cooldown until which no new proposal is requested.
+        #: Set after a protective exit so the model cannot immediately
+        #: re-enter the position it was just stopped out of.
+        self._cooldown_until: dict[str, float] = {}
+        #: The most recent proposals, exposed to the model through the
+        #: ``get_recent_decisions`` read-only tool.
+        self._recent_decisions: deque[dict[str, Any]] = deque(maxlen=50)
+        #: The (UTC) day the LLM token budget counters belong to.
+        self._budget_day = datetime.now(timezone.utc).date()
 
     # -- construction -------------------------------------------------------
     def _build_broker(self) -> Broker:
@@ -284,7 +308,124 @@ class TradingApp:
         items = self._refresh_news()
         if not items:
             return {}
+        if self.settings.intel.use_grok_sentiment and self.grok is not None:
+            summary = self._grok_sentiment(symbol, items)
+            if summary is not None:
+                return summary
         return self.sentiment.summarise(items, symbol)
+
+    def _grok_sentiment(
+        self, symbol: str, items: list[NewsItem]
+    ) -> dict[str, Any] | None:
+        """Ask the model for a sentiment summary (falls back to the local one)."""
+        try:
+            summary = self.grok.sentiment_summary(items, symbol)
+        except Exception as exc:  # noqa: BLE001 - fall back to the local scorer
+            logger.warning("grok sentiment failed for %s: %s", symbol, exc)
+            return None
+        if not summary:
+            return None
+        return dict(summary)
+
+    # -- read-only tools ----------------------------------------------------
+    # The model may call these while it thinks.  They only ever *read* state:
+    # nothing here places, changes or cancels an order.
+
+    def _tool_handlers(
+        self, symbol: str
+    ) -> dict[str, Callable[[dict[str, Any]], Any]]:
+        """Return the read-only tool handlers bound to ``symbol``."""
+        return {
+            "get_market_snapshot": lambda args: self._tool_market_snapshot(symbol),
+            "get_order_book": lambda args: self._tool_order_book(symbol, args),
+            "get_candles": lambda args: self._tool_candles(symbol, args),
+            "get_position": lambda args: self._tool_position(symbol),
+            "get_portfolio": lambda args: self._tool_portfolio(),
+            "get_recent_decisions": lambda args: self._tool_recent_decisions(symbol, args),
+            "get_news": lambda args: self._tool_news(symbol, args),
+        }
+
+    def _tool_market_snapshot(self, symbol: str) -> dict[str, Any]:
+        """Return the current market snapshot of ``symbol``."""
+        book = self.collector.latest(symbol) if self.collector else None
+        snapshot = self.snapshot_builder.build(symbol, book, self.portfolio)
+        return dict(snapshot.to_context())
+
+    def _tool_order_book(self, symbol: str, args: dict[str, Any]) -> dict[str, Any]:
+        """Return the top levels of the order book of ``symbol``."""
+        book = self.collector.latest(symbol) if self.collector else None
+        if book is None:
+            return {"error": f"no order book available for {symbol}"}
+        levels = max(1, min(50, int(args.get("levels") or 10)))
+        spread_pct = None
+        if book.spread is not None and book.best_ask:
+            spread_pct = float(book.spread / book.best_ask)
+        return {
+            "symbol": symbol,
+            "best_bid": float(book.best_bid) if book.best_bid is not None else None,
+            "best_ask": float(book.best_ask) if book.best_ask is not None else None,
+            "mid": float(book.mid) if book.mid is not None else None,
+            "spread_pct": spread_pct,
+            "imbalance": book.imbalance(levels),
+            "bids": [
+                {"price": float(level.price), "size": float(level.size)}
+                for level in book.bids[:levels]
+            ],
+            "asks": [
+                {"price": float(level.price), "size": float(level.size)}
+                for level in book.asks[:levels]
+            ],
+        }
+
+    def _tool_candles(self, symbol: str, args: dict[str, Any]) -> dict[str, Any]:
+        """Return the most recent candles of ``symbol``."""
+        limit = max(1, min(200, int(args.get("limit") or 20)))
+        try:
+            candles = list(self._candles_for(symbol))
+        except Exception as exc:  # noqa: BLE001 - tools must never raise
+            return {"error": str(exc)}
+        return {"symbol": symbol, "candles": candles[-limit:]}
+
+    def _tool_position(self, symbol: str) -> dict[str, Any]:
+        """Return the open position of ``symbol``."""
+        position = self.portfolio.positions.get(symbol)
+        if position is None:
+            return {"symbol": symbol, "position": None}
+        return {
+            "symbol": symbol,
+            "size": float(position.size),
+            "avg_price": float(position.avg_price),
+            "last_mark": float(position.last_mark) if position.last_mark else None,
+            "unrealized_pnl": float(position.unrealized_pnl),
+        }
+
+    def _tool_portfolio(self) -> dict[str, Any]:
+        """Return the account equity, cash and open exposure."""
+        return {
+            "equity": float(self.portfolio.equity),
+            "cash": float(self.portfolio.cash),
+            "exposure": float(self.portfolio.market_value),
+            "positions": {
+                token_id: {
+                    "size": float(position.size),
+                    "avg_price": float(position.avg_price),
+                }
+                for token_id, position in self.portfolio.positions.items()
+            },
+        }
+
+    def _tool_recent_decisions(
+        self, symbol: str, args: dict[str, Any]
+    ) -> dict[str, Any]:
+        """Return the most recent proposals recorded in this session."""
+        limit = max(1, min(50, int(args.get("limit") or 10)))
+        items = [item for item in self._recent_decisions if item.get("symbol") == symbol]
+        return {"symbol": symbol, "decisions": items[-limit:]}
+
+    def _tool_news(self, symbol: str, args: dict[str, Any]) -> dict[str, Any]:
+        """Return the recent news items relevant to ``symbol``."""
+        limit = max(1, min(50, int(args.get("limit") or 10)))
+        return {"symbol": symbol, "news": self._news_for(symbol)[:limit]}
 
     # -- trading loop -------------------------------------------------------
     def step(self) -> list[ExecutionResult]:
@@ -295,6 +436,13 @@ class TradingApp:
 
         if self._kill_switch_engaged:
             return results
+
+        # Collect the fills of orders that are still resting.  This never
+        # blocks: it is a single non-blocking read per open order.
+        try:
+            self.engine.poll_open_fills()
+        except Exception as exc:  # noqa: BLE001 - polling must never break the loop
+            logger.warning("could not poll resting orders: %s", exc)
 
         books = self.collector.latest_all()
         for symbol, book in books.items():
@@ -320,6 +468,16 @@ class TradingApp:
             if result.ok:
                 self._remember_protective_levels(symbol, signal)
                 logger.info("executed: %s", signal.describe())
+            elif result.rule == "order_resting":
+                # The order was accepted and is waiting for fills; they are
+                # collected on a later cycle.  This is not a risk block.
+                logger.info("order resting for %s: %s", symbol, result.reason)
+                self._notify(
+                    "order",
+                    f"order for {symbol} accepted, awaiting fills",
+                    severity="info",
+                    fields={"symbol": symbol, "rule": result.rule},
+                )
             else:
                 logger.info("not executed (%s): %s", result.rule, result.reason)
                 self._notify(
@@ -335,6 +493,12 @@ class TradingApp:
 
     def _should_evaluate(self, symbol: str, snapshot: MarketSnapshot) -> bool:
         """Ask the trigger gate whether the model may think about ``symbol``."""
+        cooldown_until = self._cooldown_until.get(symbol, 0.0)
+        if cooldown_until > time.monotonic():
+            logger.info(
+                "symbol %s is in cooldown for %.0fs more", symbol, cooldown_until - time.monotonic()
+            )
+            return False
         price = float(snapshot.price) if snapshot.price is not None else None
         atr = snapshot.indicators.get("atr_14")
         position = self.portfolio.positions.get(symbol)
@@ -367,10 +531,32 @@ class TradingApp:
             return outcome
         return self.decision_engine.decide(symbol, snapshot, self.portfolio)
 
+    def _start_cooldown(self, symbol: str) -> None:
+        """Block new proposals for ``symbol`` for the configured cooldown."""
+        cooldown = float(self.settings.risk.cooldown_after_stop_s)
+        if cooldown <= 0:
+            return
+        self._cooldown_until[symbol] = time.monotonic() + cooldown
+        logger.info("cooldown for %s set to %.0fs", symbol, cooldown)
+
     def _protective_exits(self, books: dict[str, OrderBook]) -> list[ExecutionResult]:
-        """Close positions that hit the stop-loss or take-profit level."""
+        """Close positions that hit a protective level.
+
+        Two independent protections are applied:
+
+        * the model's stop loss / take profit, remembered in ``self._protective``;
+        * the portfolio-level ``risk.stop_loss_pct`` rule, which closes any
+          position whose unrealised loss exceeds a fraction of the equity.
+        """
         results: list[ExecutionResult] = []
-        for symbol, levels in list(self._protective.items()):
+        marks = {
+            symbol: book.mid for symbol, book in books.items() if book.mid is not None
+        }
+        portfolio_stops = {
+            signal.token_id: signal for signal in self.risk.stop_loss_signals(marks)
+        }
+
+        for symbol in list(self.portfolio.positions):
             position = self.portfolio.positions.get(symbol)
             if position is None or position.size == 0:
                 self._protective.pop(symbol, None)
@@ -379,19 +565,25 @@ class TradingApp:
             if book is None or book.mid is None:
                 continue
             mark = book.mid
+            levels = self._protective.get(symbol, {})
             stop = levels.get("stop_loss")
             target = levels.get("take_profit")
             reason = ""
+            strategy = "protective"
+            stopped = False
             if stop and ((position.size > 0 and mark <= Decimal(str(stop)))
                          or (position.size < 0 and mark >= Decimal(str(stop)))):
                 reason = f"stop loss hit at {mark} (level {stop})"
+                stopped = True
             elif target and ((position.size > 0 and mark >= Decimal(str(target)))
                              or (position.size < 0 and mark <= Decimal(str(target)))):
                 reason = f"take profit hit at {mark} (level {target})"
+            elif symbol in portfolio_stops:
+                reason = portfolio_stops[symbol].reason
+                strategy = "risk_stop"
+                stopped = True
             if not reason:
                 continue
-            from .strategy.base import Action, Signal
-
             # A protective exit must *cross* the spread: selling a long at the
             # mid price would rest above the best bid and never fill.
             exit_price = book.best_bid if position.size > 0 else book.best_ask
@@ -402,19 +594,53 @@ class TradingApp:
                 token_id=symbol,
                 price=exit_price,
                 reason=reason,
-                strategy="protective",
+                strategy=strategy,
             )
             result = self.engine.execute(signal, book=book)
             results.append(result)
-            self._protective.pop(symbol, None)
-            self._notify(
-                "risk_block",
-                f"protective exit for {symbol}: {reason}",
-                severity="warning",
-                fields={"symbol": symbol, "rule": "protective_exit"},
-            )
-            logger.warning("protective exit for %s: %s", symbol, reason)
+            self._after_protective_exit(symbol, result, reason, stopped)
+
+        # Drop protective levels of symbols that are no longer held.
+        for symbol in list(self._protective):
+            position = self.portfolio.positions.get(symbol)
+            if position is None or position.size == 0:
+                self._protective.pop(symbol, None)
         return results
+
+    def _after_protective_exit(
+        self, symbol: str, result: ExecutionResult, reason: str, stopped: bool
+    ) -> None:
+        """Clean up after a protective exit.
+
+        The protective level is only removed when the close actually
+        succeeded.  When the close was blocked (for instance by the daily-loss
+        circuit breaker) the level is kept, so the exit is retried on the next
+        cycle instead of leaving the position unprotected.
+        """
+        if not result.ok:
+            self._notify(
+                "protective_exit_failed",
+                f"protective exit for {symbol} failed: {result.reason or result.rule}",
+                severity="critical",
+                fields={"symbol": symbol, "rule": result.rule, "reason": result.reason},
+            )
+            logger.error(
+                "protective exit for %s failed (%s): %s - keeping the protective level",
+                symbol,
+                result.rule,
+                result.reason,
+            )
+            return
+        self._protective.pop(symbol, None)
+        if stopped:
+            self._start_cooldown(symbol)
+        self._notify(
+            "risk_block",
+            f"protective exit for {symbol}: {reason}",
+            severity="warning",
+            fields={"symbol": symbol, "rule": "protective_exit"},
+        )
+        logger.warning("protective exit for %s: %s", symbol, reason)
 
     def _remember_protective_levels(self, symbol: str, signal: Any) -> None:
         """Store the stop-loss / take-profit levels of a fresh position."""
@@ -445,7 +671,16 @@ class TradingApp:
         self._decisions += 1
         if outcome.degraded:
             self._degraded += 1
+            # A degraded decision is a system error, not just a HOLD: it must
+            # be visible in the error window and raise an operator alert once
+            # the threshold is reached.
+            self.monitor.record_error(
+                "grok_degraded",
+                outcome.error or "the model did not return a usable proposal",
+                symbol=outcome.symbol,
+            )
         decision = outcome.decision
+        self._remember_decision(outcome)
         try:
             self.audit.log_decision(
                 AIDecisionLog(
@@ -465,6 +700,28 @@ class TradingApp:
             )
         except Exception as exc:  # noqa: BLE001 - auditing must not break the loop
             logger.warning("could not audit decision: %s", exc)
+
+    def _remember_decision(self, outcome: DecisionOutcome) -> None:
+        """Keep the latest proposals so the model can look back at them."""
+        decision = outcome.decision
+        signal = outcome.signal
+        self._recent_decisions.append(
+            {
+                "symbol": outcome.symbol,
+                "timestamp": time.time(),
+                "action": decision.action.value if decision else "DEGRADED",
+                "confidence": decision.confidence if decision else 0.0,
+                "suggested_position_pct": (
+                    decision.suggested_position_pct if decision else 0.0
+                ),
+                "stop_loss": decision.stop_loss if decision else None,
+                "take_profit": decision.take_profit if decision else None,
+                "rationale": (decision.rationale if decision else "")[:400],
+                "executed": bool(signal is not None and signal.is_actionable),
+                "rejected_reason": outcome.rejected_reason,
+                "degraded": outcome.degraded,
+            }
+        )
 
     def _audit_execution(self, outcome: DecisionOutcome, result: ExecutionResult) -> None:
         """Record the risk verdict and the order of an execution attempt."""
@@ -559,6 +816,25 @@ class TradingApp:
         return state.engaged
 
     # -- main loop ----------------------------------------------------------
+    def _maybe_reset_budget(self) -> None:
+        """Reset the LLM token budget when the trading day changes.
+
+        Without this the daily cap would be consumed once and the model would
+        stay degraded for the rest of the process lifetime.
+        """
+        today = datetime.now(timezone.utc).date()
+        if today == self._budget_day:
+            return
+        self._budget_day = today
+        if self.grok is None:
+            return
+        try:
+            self.grok.reset_daily_budget()
+        except Exception as exc:  # noqa: BLE001 - a failed reset must not kill the loop
+            logger.warning("could not reset the daily token budget: %s", exc)
+            return
+        logger.info("daily token budget reset for %s", today)
+
     def run(self, duration_s: float | None = None, max_iterations: int | None = None) -> AppStatus:
         """Run the trading loop until the duration/iteration budget is used up."""
         symbols = [symbol.upper() for symbol in self.settings.symbols]
@@ -591,6 +867,7 @@ class TradingApp:
                     break
                 if max_iterations is not None and iterations >= max_iterations:
                     break
+                self._maybe_reset_budget()
                 if self._check_kill_switch():
                     self._stop.wait(self.settings.market_data.poll_interval_s)
                     iterations += 1
@@ -605,6 +882,7 @@ class TradingApp:
                     continue
                 try:
                     self.step()
+                    self.monitor.record_success()
                 except Exception as exc:  # noqa: BLE001 - one bad cycle must not kill the bot
                     self._last_error = str(exc)
                     self.monitor.record_error("trading_cycle", str(exc))

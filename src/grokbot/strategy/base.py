@@ -34,7 +34,7 @@ class Signal:
     price: Decimal | None = None
     market_id: str = ""
     confidence: float = 0.0
-    size_weight: float = 1.0  # fraction of the risk budget the strategy asks for
+    size_weight: float = 1.0  # fraction of the bankroll the strategy asks for
     reason: str = ""
     strategy: str = ""
     metadata: dict[str, Any] = field(default_factory=dict)

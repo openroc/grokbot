@@ -247,17 +247,21 @@ grokbot decide --symbol BTCUSDT
 | 4 | 有可执行价格（买用 ask，卖用 bid） | HOLD，`no executable price ...` |
 | 5 | `risk.require_stop_loss` 为真时必须带 `stop_loss` | HOLD，`proposal has no stop loss` |
 | 6 | 止损在价格正确一侧（BUY: stop < price；SELL: stop > price） | HOLD，`stop loss ... is on the wrong side of price ...` |
-| 7 | 仓位折算 | 通过 |
+| 7 | 止盈在价格正确一侧（BUY: tp > price；SELL: tp < price） | HOLD，`take profit ... is on the wrong side of price ...` |
+| 8 | 仓位折算 | 通过 |
 
 **仓位折算**（`size_weight`）：
 
 ```python
-weight = clamp(suggested_position_pct / risk.max_position_per_market, 0.0, 1.0)
+weight = clamp(suggested_position_pct, 0.0, 1.0)
 ```
 
-模型说「用 10% 的资金」而单市场上限是 25%，那么 `weight = 0.4`，
-即只用单笔风险预算的 40%。模型说 50% 则 `weight = 1.0`（用满，但仍受硬限额约束）。
-模型**永远无法**突破 `max_position_per_market`。
+`suggested_position_pct` 就是模型要求的**占总资金比例**（Schema 与系统提示词都这么定义），
+因此直接使用：模型说「用 10% 的资金」，`weight = 0.10`。
+
+单市场上限 `max_position_per_market` **不再**折进这个数字，而是由风控网关作为独立硬限额
+拦截（`risk.evaluate` 的 per-market headroom 检查）。模型说 50% 而上限是 25% 时，
+下出来的订单会被 headroom 截到 25% —— 模型**永远无法**突破 `max_position_per_market`。
 
 通过后生成 `Signal`：
 

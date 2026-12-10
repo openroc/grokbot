@@ -31,6 +31,21 @@ def _floats(values: Sequence[float]) -> list[float]:
     return [float(value) for value in values]
 
 
+def _number(value: object, fallback: float) -> float:
+    """Coerce ``value`` to a float, falling back to ``fallback`` when unusable.
+
+    Market data feeds regularly deliver ``None`` (or a string) for the
+    high/low/volume of a candle.  Such a candle must not abort the whole
+    indicator computation, so the caller supplies a sane fallback.
+    """
+    if value is None:
+        return fallback
+    try:
+        return float(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return fallback
+
+
 def sma(values: Sequence[float], period: int) -> float | None:
     """Return the simple moving average of the last ``period`` values."""
     if period <= 0:
@@ -216,9 +231,9 @@ def compute_indicators(candles: Sequence[Mapping[str, float]]) -> dict[str, floa
         except (KeyError, TypeError, ValueError):
             continue
         closes.append(close_value)
-        highs.append(float(candle.get("high", close_value)))
-        lows.append(float(candle.get("low", close_value)))
-        volumes.append(float(candle.get("volume", 0.0)))
+        highs.append(_number(candle.get("high"), close_value))
+        lows.append(_number(candle.get("low"), close_value))
+        volumes.append(_number(candle.get("volume"), 0.0))
 
     result: dict[str, float] = {}
     if not closes:

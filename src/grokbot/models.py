@@ -216,8 +216,13 @@ class Position:
 
     @property
     def market_value(self) -> Decimal:
+        """The value of the position.
+
+        Without a mark the entry price is used, so an open position is not
+        worth zero before the first market update.
+        """
         if self.last_mark is None:
-            return Decimal(0)
+            return self.size * self.avg_price
         return self.size * self.last_mark
 
     @property

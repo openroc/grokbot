@@ -35,22 +35,28 @@
 固定分数风险模型，逐层取最小值：
 
 ```
-① 基础仓位   = 权益 × risk_per_trade × weight ÷ max(0.01, max_price_deviation × 价格)
-   其中 weight = clamp(suggested_position_pct / max_position_per_market, 0, 1)
-② 单市场上限 = 权益 × max_position_per_market ÷ 价格  （减掉当前持仓）
-③ 流动性上限 = 可见深度 × max_book_participation
-④ 单笔上限   = max_order_size
-⑤ 现金上限   = (现金 − 现金 × min_cash_reserve) ÷ 价格   （仅买入）
-⑥ 量化       = 向下取整到 size_quantum 的整数倍
+① 目标名义额 = 权益 × weight ÷ 价格
+   其中 weight = clamp(suggested_position_pct, 0, 1)（模型要求的占总资金比例）
+② 风险预算额 = 权益 × risk_per_trade ÷ max(0.01, max_price_deviation × 价格)
+   实际基础仓位 = min(①, ②)
+③ 单市场上限 = 权益 × max_position_per_market ÷ 价格  （减掉当前持仓）
+④ 流动性上限 = 可见深度 × max_book_participation
+⑤ 单笔上限   = max_order_size
+⑥ 现金上限   = (现金 − 现金 × min_cash_reserve) ÷ 价格   （仅买入）
+⑦ 量化       = 向下取整到 size_quantum 的整数倍
 ```
 
-第③ 步的含义：**永远不吞掉整个盘口**。吃掉 25% 以上的挂单量，实际成交价会远差于
+第④ 步的含义：**永远不吞掉整个盘口**。吃掉 25% 以上的挂单量，实际成交价会远差于
 挂单价，那笔交易的真实风险远超模型设想的止损距离。
 
-第⑥ 步保证数量符合交易所的 `stepSize`，避免下单被交易所拒绝。
+第⑦ 步保证数量符合交易所的 `stepSize`，避免下单被交易所拒绝。
 
-**平仓有特殊待遇**：`market_headroom()` 在减少仓位时（平多、平空）允许
-「先清空当前仓位，再按同一上限开新仓」，即 `current + cap_shares`。
+**卖出是减仓**：SELL 的数量就是当前多头持仓本身（减仓不吃风险预算，也不受
+`risk_per_trade` 约束），再依次套用③④⑤⑦。没有多头持仓时数量为 0，
+`risk.evaluate` 会以 `no_position_to_sell` 拒绝，引擎同样拒绝裸卖空。
+
+**减仓有特殊待遇**：`market_headroom()` 在卖出（减仓）时返回当前多头持仓的股数，
+即可以一次清空；买入时返回 `cap_shares − current`，也就是「上限减掉已经占用的部分」。
 减仓不应该被仓位上限挡住。
 
 ### 1.2 限额检查 `check_limits()`
@@ -61,13 +67,18 @@
 | --- | --- | --- | --- |
 | `max_daily_loss` | 当日亏损比例 > 阈值 | `0.03`（3%） | 当日权益较日初的跌幅 |
 | `max_drawdown` | 当前回撤 > 阈值 | `0.10`（10%） | 相对当日峰值权益 |
-| `max_total_exposure` | 总敞口 / 权益 > 阈值 | `0.60` | 所有持仓市值之和 |
+| `max_total_exposure` | 总毛敞口 / 权益 > 阈值 | `0.60` | 所有持仓**毛额**（`abs(size) × mark`）之和 |
 | `max_orders_per_minute` | 最近 60 秒下单数 ≥ 阈值 | `10` | 滑动窗口 |
 | `max_orders_per_day` | 当日下单总数 ≥ 阈值 | `200` | 自然日切分，跨日自动清零 |
 
 - 当日亏损 = 已实现 + 浮动盈亏，相对**当日开盘权益**（`_day_start_equity`）。
 - 回撤 = `(峰值权益 − 当前权益) / 峰值权益`，峰值随权益新高上移。
-- 订单计数在每次成功下单后 `register_order()` 累加。
+- 订单计数在每次成功下单后 `register_order()` 累加；分钟窗口与**日计数是两条独立的计数**
+  （`_order_times` / `_orders_today`），日计数在跨日时清零。
+- **减仓永远允许**：`check_limits(reducing=True)` 会跳过 `max_daily_loss`、`max_drawdown`
+  与 `max_total_exposure`。熔断不能把机器人锁死在触发熔断的那个仓位里 —— 日亏熔断之后
+  保护性平仓仍然必须能执行。
+- 日单检查**先于**分钟检查，命中即拒绝，避免同一次下单被记两次。
 
 ### 1.3 其它组合级约束
 

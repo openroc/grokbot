@@ -29,6 +29,7 @@ SUPPORTED_KEYS = (
     "portfolio",
     "candles",
     "news",
+    "sentiment",
     "recent_decisions",
 )
 
@@ -74,7 +75,8 @@ def _render_value(key: str, value: Any) -> Any:
             return repr(float(value))
         return value
     if isinstance(value, dict):
-        return {k: _render_value(str(k), v) for k, v in value.items()}
+        # Keys are stringified so non-serialisable keys cannot break the dump.
+        return {str(k): _render_value(str(k), v) for k, v in value.items()}
     if isinstance(value, (list, tuple)):
         return [_render_value(key, item) for item in value]
     return value
@@ -85,6 +87,62 @@ def _truncate(items: list[Any], limit: int) -> list[Any]:
     if len(items) <= limit:
         return list(items)
     return list(items[-limit:])
+
+
+def _news_keys(item: Any) -> set[tuple[Any, ...]]:
+    """Return the identity keys of one news item.
+
+    Two items are the same when they share an ``id``, a ``url`` or a
+    ``(source, title)`` pair.  Items without any of those fields fall back to
+    their full content.
+    """
+    if not isinstance(item, dict):
+        return {("content", json.dumps(item, sort_keys=True, default=str))}
+    keys: set[tuple[Any, ...]] = set()
+    if item.get("id") is not None:
+        keys.add(("id", str(item["id"])))
+    if item.get("url") is not None:
+        keys.add(("url", str(item["url"])))
+    source = item.get("source")
+    title = item.get("title")
+    if source is not None or title is not None:
+        keys.add(("source_title", str(source), str(title)))
+    if not keys:
+        keys.add(("content", json.dumps(item, sort_keys=True, default=str)))
+    return keys
+
+
+def dedupe_news(items: list[Any]) -> list[Any]:
+    """Drop duplicated news items while preserving the original order."""
+    seen: set[tuple[Any, ...]] = set()
+    unique: list[Any] = []
+    for item in items:
+        keys = _news_keys(item)
+        if keys & seen:
+            continue
+        seen |= keys
+        unique.append(item)
+    return unique
+
+
+def build_system_prompt(base: str, price_band_pct: float) -> str:
+    """Append the stop-loss band constraint to ``base``.
+
+    Args:
+        base: The base system prompt; its content is kept intact.
+        price_band_pct: Maximum stop-loss distance as a fraction of the price
+            (``0.02`` means 2%).
+
+    Returns:
+        The base prompt with the band instruction appended.
+    """
+    percent = round(float(price_band_pct) * 100.0, 4)
+    band = (
+        f"The stop-loss distance must stay within {percent:g}% of the current price "
+        f"(at most {percent:g}% away from the last price in either direction); "
+        "never propose a stop-loss outside that band."
+    )
+    return f"{base.rstrip()}\n{band}"
 
 
 def render_context(context: dict[str, Any]) -> str:
@@ -132,7 +190,7 @@ def build_messages(
     merged = dict(context or {})
     if news:
         items = list(merged.get("news") or []) + list(news)
-        merged["news"] = _truncate(items, MAX_NEWS)
+        merged["news"] = _truncate(dedupe_news(items), MAX_NEWS)
     rendered = render_context(merged)
     user_content = f"Symbol: {symbol}\nMarket context:\n{rendered}"
     return [
@@ -147,5 +205,7 @@ __all__ = [
     "MAX_NEWS",
     "SUPPORTED_KEYS",
     "build_messages",
+    "build_system_prompt",
+    "dedupe_news",
     "render_context",
 ]

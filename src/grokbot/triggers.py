@@ -7,7 +7,8 @@ throttles:
 Trigger families
 ----------------
 ``timer``      a periodic evaluation (``triggers.interval_s``),
-``price``      the price moved more than ``event_price_move_pct``,
+``price``      the price moved more than ``event_price_move_pct`` relative to
+               the price of roughly ``triggers.price_lookback_s`` ago,
 ``volatility`` the ATR spiked beyond ``event_atr_spike`` times its average,
 ``news``       a relevant news item arrived,
 ``pnl``        an open position moved by ``position_pnl_threshold_pct``.
@@ -31,6 +32,12 @@ from .logging_setup import get_logger
 
 logger = get_logger("triggers")
 
+#: How long a recorded price stays in the per-symbol history (seconds).
+PRICE_HISTORY_S = 300.0
+
+#: How far back the price-move baseline is taken from (seconds).
+PRICE_LOOKBACK_S = 60.0
+
 
 @dataclass
 class TriggerState:
@@ -42,6 +49,8 @@ class TriggerState:
     average_atr: float | None = None
     evaluations: int = 0
     suppressed: int = 0
+    #: Timestamped ``(monotonic, price)`` samples, newest last.
+    price_history: deque[tuple[float, float]] = field(default_factory=deque, repr=False)
 
 
 @dataclass
@@ -112,7 +121,7 @@ class TriggerGate:
             )
 
         # -- trigger families ------------------------------------------------
-        family, reason = self._family(symbol, state, price, atr, has_news, pnl_pct)
+        family, reason = self._family(symbol, state, now, price, atr, has_news, pnl_pct)
         if family is None:
             self._suppress(state, "no trigger")
             return TriggerVerdict(False, "no trigger fired")
@@ -129,9 +138,22 @@ class TriggerGate:
         self.total_evaluations += 1
 
     def note_price(self, symbol: str, price: float | None) -> None:
-        """Remember the latest price of ``symbol``."""
-        if price is not None:
-            self.state(symbol).last_price = price
+        """Append the latest price of ``symbol`` to its price history.
+
+        The history keeps roughly the last :data:`PRICE_HISTORY_S` seconds and
+        is the basis of the price-move trigger, which compares the current
+        price with the price of about :data:`PRICE_LOOKBACK_S` seconds ago.
+        """
+        if price is None:
+            return
+        state = self.state(symbol)
+        state.last_price = price
+        now = self._clock()
+        history = state.price_history
+        history.append((now, price))
+        cutoff = now - PRICE_HISTORY_S
+        while history and history[0][0] < cutoff:
+            history.popleft()
 
     def stats(self) -> dict[str, Any]:
         """Return a summary of the gate's counters."""
@@ -149,10 +171,32 @@ class TriggerGate:
         }
 
     # -- internals ---------------------------------------------------------
+    def _price_baseline(self, state: TriggerState, now: float) -> float | None:
+        """Return the price the move is measured against.
+
+        The baseline is the price of about :data:`PRICE_LOOKBACK_S` seconds
+        ago.  When the history does not reach back that far yet, the oldest
+        known price is used instead.
+        """
+        history = state.price_history
+        if not history:
+            return None
+        cutoff = now - PRICE_LOOKBACK_S
+        baseline: float | None = None
+        for timestamp, price in history:
+            if timestamp <= cutoff:
+                baseline = price
+            else:
+                break
+        if baseline is None:
+            baseline = history[0][1]
+        return baseline
+
     def _family(
         self,
         symbol: str,
         state: TriggerState,
+        now: float,
         price: float | None,
         atr: float | None,
         has_news: bool,
@@ -162,14 +206,14 @@ class TriggerGate:
         # Timer.
         if not state.last_evaluation:
             return "timer", "first evaluation"
-        if self._clock() - state.last_evaluation >= self.config.interval_s:
+        if now - state.last_evaluation >= self.config.interval_s:
             return "timer", "periodic interval elapsed"
 
-        # Price move.
+        # Price move: compared against the price of ~PRICE_LOOKBACK_S ago.
         if price is not None:
-            previous = state.last_price
-            if previous and previous > 0:
-                move = abs(price - previous) / previous
+            baseline = self._price_baseline(state, now)
+            if baseline and baseline > 0:
+                move = abs(price - baseline) / baseline
                 if move >= self.config.event_price_move_pct:
                     state.last_price = price
                     return "price", f"price moved {move:.2%}"

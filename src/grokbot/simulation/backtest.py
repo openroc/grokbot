@@ -40,8 +40,16 @@ class BacktestResult:
     orders: list[ExecutionResult] = field(default_factory=list)
     risk_blocks: list[dict[str, Any]] = field(default_factory=list)
     books_processed: int = 0
+    #: Number of signals the strategy produced (kept for backwards compatibility).
     signals_generated: int = 0
+    #: Number of strategy signals that turned into a filled order.
     signals_actionable: int = 0
+    #: Number of signals produced by the strategy.
+    strategy_signals: int = 0
+    #: Number of strategy signals that turned into a filled order.
+    strategy_signals_actionable: int = 0
+    #: Number of protective exits triggered by the risk manager's stop-loss.
+    protective_exits: int = 0
     config: dict[str, Any] = field(default_factory=dict)
 
     def summary(self) -> dict[str, Any]:
@@ -50,6 +58,9 @@ class BacktestResult:
             "books_processed": self.books_processed,
             "signals_generated": self.signals_generated,
             "signals_actionable": self.signals_actionable,
+            "strategy_signals": self.strategy_signals,
+            "strategy_signals_actionable": self.strategy_signals_actionable,
+            "protective_exits": self.protective_exits,
             "orders": len(self.orders),
             "risk_blocks": len(self.risk_blocks),
             "config": self.config,
@@ -157,9 +168,12 @@ class BacktestEngine:
         orders: list[ExecutionResult] = []
         tracker = _TradeTracker()
         history: dict[str, list[OrderBook]] = {}
-        exposure_steps = 0
+        strategy_signals = 0
+        strategy_signals_actionable = 0
+        protective_exits = 0
         steps = 0
-        previous_equity = self.start_equity
+        exposure_ratio_sum = 0.0
+        exposure_steps = 0
 
         for book in books:
             steps += 1
@@ -178,9 +192,12 @@ class BacktestEngine:
             signal: Signal = self.strategy.on_book(context)
             traded_tokens: set[str] = set()
             if signal is not None and signal.is_actionable:
+                strategy_signals += 1
                 result = engine.execute(signal, book=book)
                 orders.append(result)
                 traded_tokens.add(signal.token_id)
+                if result.ok:
+                    strategy_signals_actionable += 1
                 for fill in result.fills:
                     tracker.on_fill(
                         fill.token_id, fill.side, float(fill.price), float(fill.size), fill.timestamp
@@ -196,6 +213,8 @@ class BacktestEngine:
                 result = engine.execute(stop_signal, book=last_book.get(stop_signal.token_id))
                 orders.append(result)
                 traded_tokens.add(stop_signal.token_id)
+                if result.ok:
+                    protective_exits += 1
                 for fill in result.fills:
                     tracker.on_fill(
                         fill.token_id, fill.side, float(fill.price), float(fill.size), fill.timestamp
@@ -209,11 +228,18 @@ class BacktestEngine:
 
             equity = float(portfolio.equity)
             equity_curve.append(equity)
-            if abs(equity - previous_equity) > 1e-9:
-                exposure_steps += 1
-            previous_equity = equity
 
-        exposure_ratio = exposure_steps / steps if steps else 0.0
+            # Time-weighted gross exposure: |position value| summed over the
+            # portfolio and expressed as a fraction of the equity.
+            gross_exposure = 0.0
+            for position in portfolio.positions.values():
+                mark = position.last_mark if position.last_mark is not None else position.avg_price
+                gross_exposure += abs(float(position.size) * float(mark))
+            step_ratio = gross_exposure / equity if equity > 0 else 0.0
+            exposure_ratio_sum += step_ratio
+            exposure_steps += 1
+
+        exposure_ratio = exposure_ratio_sum / exposure_steps if exposure_steps else 0.0
         metrics = compute_metrics(
             equity_curve,
             tracker.trades,
@@ -231,8 +257,11 @@ class BacktestEngine:
             orders=orders,
             risk_blocks=list(risk.blocks),
             books_processed=steps,
-            signals_generated=steps,
-            signals_actionable=sum(1 for o in orders if o.ok),
+            signals_generated=strategy_signals,
+            signals_actionable=strategy_signals_actionable,
+            strategy_signals=strategy_signals,
+            strategy_signals_actionable=strategy_signals_actionable,
+            protective_exits=protective_exits,
             config={
                 "seed": self.seed,
                 "start_equity": self.start_equity,

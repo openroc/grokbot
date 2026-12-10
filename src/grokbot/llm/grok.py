@@ -17,13 +17,16 @@ from ..config import GrokConfig
 from ..errors import ApiError, AuthError, GrokBotError, TransportError
 from ..http import ResilientSession
 from ..logging_setup import get_logger
-from .prompts import DEFAULT_SYSTEM_PROMPT, build_messages
+from .prompts import DEFAULT_SYSTEM_PROMPT, MAX_NEWS, build_messages, build_system_prompt
 from .schema import DecisionError, TradingDecision, build_response_format, estimate_tokens
 
 logger = get_logger("llm")
 
 #: Signature of an injectable transport: ``(method, url, payload) -> dict``.
 Transport = Callable[[str, str, dict[str, Any]], dict[str, Any]]
+
+#: Labels accepted by :meth:`GrokClient.sentiment_summary`.
+SENTIMENT_LABELS = ("bullish", "bearish", "neutral")
 
 
 class BudgetExceededError(GrokBotError):
@@ -70,6 +73,7 @@ class DecisionRequest:
     news: list[dict[str, Any]] = field(default_factory=list)
     system_prompt: str | None = None
     tools: list[dict[str, Any]] | None = None
+    handlers: dict[str, Callable[[dict[str, Any]], Any]] | None = None
 
 
 @dataclass
@@ -139,6 +143,7 @@ class GrokClient:
         self._stats["prompt_tokens"] = 0
         self._stats["completion_tokens"] = 0
         self._stats["total_tokens"] = 0
+        self._stats["budget_exhausted"] = 0
 
     # -- low level ---------------------------------------------------------
     def _headers(self) -> dict[str, str]:
@@ -159,9 +164,9 @@ class GrokClient:
         if session is None:
             session = ResilientSession(timeout_s=timeout_s)
             self._session = session
-        # ``ResilientSession`` applies its own timeout per request.
-        session.timeout_s = timeout_s
-        response = session.post(url, json=payload, headers=self._headers())
+        # The timeout is applied to this request only; the shared session keeps
+        # its own default so other clients are unaffected.
+        response = session.post(url, json=payload, headers=self._headers(), timeout=timeout_s)
         if response.status_code >= 400:
             raise ApiError(
                 f"grok api error {response.status_code}: {response.text[:400]}",
@@ -296,7 +301,8 @@ class GrokClient:
             # request cannot succeed without one.
             self.api_key()
             messages = build_messages(request.symbol, request.context, request.news)
-            system_prompt = request.system_prompt or self.config.system_prompt or DEFAULT_SYSTEM_PROMPT
+            base_prompt = request.system_prompt or self.config.system_prompt or DEFAULT_SYSTEM_PROMPT
+            system_prompt = build_system_prompt(base_prompt, self.config.price_band_pct)
             if messages and messages[0].get("role") == "system":
                 messages[0] = {"role": "system", "content": system_prompt}
             else:
@@ -306,7 +312,19 @@ class GrokClient:
                 tools=request.tools,
                 response_format=build_response_format(),
             )
-        except BudgetExceededError:
+            # The model may answer with tool calls instead of a decision; run
+            # the tool loop (bounded by ``max_tool_rounds``) to let it finish.
+            if result.tool_calls and request.handlers:
+                result = self.run_tool_loop(
+                    messages,
+                    request.tools or [],
+                    request.handlers,
+                    initial=result,
+                    response_format=build_response_format(),
+                )
+        except BudgetExceededError as exc:
+            self._stats["errors"] += 1
+            logger.warning("grok decision degraded (budget): %s", exc)
             return DecisionResult(
                 decision=None,
                 raw={},
@@ -346,17 +364,24 @@ class GrokClient:
             )
 
         latency = result.latency_s or (time.monotonic() - started)
+        # Tool calls still pending mean the model never produced a decision.
+        pending_tool_calls = bool(result.tool_calls)
         try:
             payload = json.loads(result.content)
         except (TypeError, ValueError) as exc:
             self._stats["errors"] += 1
+            if pending_tool_calls:
+                error = f"tool calls not completed: {exc}"
+            else:
+                error = f"invalid decision json: {exc}"
+            logger.warning("grok decision degraded: %s", error)
             return DecisionResult(
                 decision=None,
                 raw=result.raw,
                 latency_s=latency,
                 prompt_tokens=result.prompt_tokens,
                 completion_tokens=result.completion_tokens,
-                error=f"invalid decision json: {exc}",
+                error=error,
                 degraded=True,
             )
         if not isinstance(payload, dict):
@@ -398,6 +423,9 @@ class GrokClient:
         tools: list[dict[str, Any]],
         handlers: Mapping[str, Callable[[dict[str, Any]], Any]],
         max_rounds: int | None = None,
+        *,
+        initial: ChatResult | None = None,
+        response_format: dict[str, Any] | None = None,
     ) -> ChatResult:
         """Run the assistant/tool/assistant loop until no tool calls remain.
 
@@ -406,13 +434,21 @@ class GrokClient:
             tools: Tool schemas offered to the model.
             handlers: Mapping of tool name to handler.
             max_rounds: Maximum number of tool rounds (defaults to the config).
+            initial: An already performed chat result.  When given, the first
+                chat request is skipped and this result is used as the start
+                of the loop.
+            response_format: Optional JSON schema constraint for every chat
+                request of the loop.
 
         Returns:
             The final :class:`ChatResult`.
         """
         rounds = self.config.max_tool_rounds if max_rounds is None else max_rounds
         conversation = list(messages)
-        result = self.chat(conversation, tools=tools)
+        if initial is not None:
+            result = initial
+        else:
+            result = self.chat(conversation, tools=tools, response_format=response_format)
         for _ in range(max(0, rounds)):
             message = self._extract_message(result.raw)
             calls = message.get("tool_calls") or []
@@ -450,8 +486,60 @@ class GrokClient:
                         "content": json.dumps(content, default=str),
                     }
                 )
-            result = self.chat(conversation, tools=tools)
+            result = self.chat(conversation, tools=tools, response_format=response_format)
         return result
+
+    # -- sentiment ---------------------------------------------------------
+    def sentiment_summary(
+        self,
+        news_items: list[dict[str, Any]],
+        symbol: str,
+    ) -> dict[str, Any] | None:
+        """Summarise the sentiment of ``news_items`` for ``symbol``.
+
+        Args:
+            news_items: The news items to summarise.
+            symbol: Market symbol the sentiment refers to.
+
+        Returns:
+            A dict with ``label`` (``bullish``/``bearish``/``neutral``),
+            ``score`` (float in ``[-1, 1]``) and ``summary`` (str), or ``None``
+            when the model could not be used or the answer was unusable.
+        """
+        try:
+            if not news_items:
+                return None
+            self.api_key()
+            digest = json.dumps(list(news_items)[:MAX_NEWS], ensure_ascii=False, default=str)
+            messages = [
+                {
+                    "role": "system",
+                    "content": (
+                        "You are a market news analyst. Summarise the sentiment of the news "
+                        "for one symbol. Answer with a single JSON object with the keys "
+                        '"label" (bullish, bearish or neutral), "score" (a number between -1 and 1) '
+                        'and "summary" (one short sentence), and nothing else.'
+                    ),
+                },
+                {"role": "user", "content": f"Symbol: {symbol}\nNews items:\n{digest}"},
+            ]
+            result = self.chat(messages, timeout_s=self.config.timeout_s)
+            payload = json.loads(result.content)
+            if not isinstance(payload, dict):
+                return None
+            label = str(payload.get("label") or "neutral").strip().lower()
+            if label not in SENTIMENT_LABELS:
+                label = "neutral"
+            try:
+                score = float(payload.get("score") or 0.0)
+            except (TypeError, ValueError):
+                score = 0.0
+            score = max(-1.0, min(1.0, score))
+            summary = str(payload.get("summary") or "").strip()
+            return {"label": label, "score": score, "summary": summary}
+        except Exception as exc:  # noqa: BLE001 - sentiment is best effort
+            logger.warning("grok sentiment summary unavailable: %s", exc)
+            return None
 
 
 __all__ = [

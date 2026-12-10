@@ -16,9 +16,20 @@ WRITE_TOOL_NAMES: frozenset[str] = frozenset(
         "place_order",
         "create_order",
         "cancel_order",
+        "update_order",
+        "submit_order",
+        "market_order",
+        "limit_order",
         "set_leverage",
+        "set_stop_loss",
+        "set_take_profit",
+        "close_position",
+        "open_position",
+        "buy_btc",
+        "sell_eth",
         "transfer",
         "withdraw",
+        "deposit",
     }
 )
 
@@ -30,6 +41,13 @@ WRITE_TOOL_PREFIXES: tuple[str, ...] = (
     "transfer",
     "withdraw",
     "set_leverage",
+    "set_stop",
+    "set_take",
+    "update",
+    "submit",
+    "close",
+    "buy",
+    "sell",
 )
 
 #: The read-only catalogue offered to the model.
@@ -166,10 +184,17 @@ def is_write_tool(name: str) -> bool:
 def ensure_read_only(tools: list[dict[str, Any]]) -> None:
     """Raise ``ValueError`` when ``tools`` contains a tool that may mutate state.
 
+    Every tool of the list that is actually sent to the model is validated
+    against the blacklist (explicit names plus dangerous prefixes).
+
     Raises:
         ValueError: listing every offending tool name.
     """
-    offending = [name for name in (_tool_name(tool) for tool in tools or []) if is_write_tool(name)]
+    offending: list[str] = []
+    for tool in tools or []:
+        name = _tool_name(tool)
+        if is_write_tool(name):
+            offending.append(name)
     if offending:
         raise ValueError(f"write tools are not allowed for the model: {', '.join(sorted(offending))}")
 

@@ -15,7 +15,7 @@ from dataclasses import dataclass, field
 from typing import Any, Mapping, Protocol, Sequence
 
 from .config import AlertConfig
-from .http import ResilientSession
+from .http import ResilientSession, redact_url
 from .logging_setup import get_logger
 
 logger = get_logger("alerts")
@@ -86,13 +86,14 @@ class _WebhookChannel:
 
     def _post(self, payload: dict[str, Any], text: str) -> bool:
         """Send the payload; never raises."""
+        safe_url = redact_url(self.url)
         if self.dry_run:
-            logger.info("[dry-run] %s alert -> %s: %s", self.name, self.url, text)
+            logger.info("[dry-run] %s alert -> %s: %s", self.name, safe_url, text)
             return True
         try:
             response = self._get_session().post(self.url, json=payload)
         except Exception as exc:  # pragma: no cover - defensive, network dependent
-            logger.warning("%s alert delivery failed: %s", self.name, exc)
+            logger.warning("%s alert delivery failed: %s", self.name, self._scrub(str(exc)))
             return False
         status = int(getattr(response, "status_code", 200))
         if status >= 400:
@@ -100,6 +101,16 @@ class _WebhookChannel:
             return False
         logger.info("%s alert delivered (HTTP %s)", self.name, status)
         return True
+
+    def _scrub(self, text: str) -> str:
+        """Replace the raw webhook URL (and secrets) inside ``text``."""
+        if not text:
+            return text
+        scrubbed = text.replace(self.url, redact_url(self.url))
+        token = getattr(self, "bot_token", "")
+        if token:
+            scrubbed = scrubbed.replace(token, "***")
+        return scrubbed
 
     def send(self, message: AlertMessage) -> bool:
         """Deliver the message; never raises."""

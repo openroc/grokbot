@@ -60,6 +60,10 @@ class RiskManager:
         self.portfolio = portfolio
         self._clock = clock
         self._order_times: deque[float] = deque()
+        #: Orders placed during the current trading day.  This counter is
+        #: independent of ``_order_times`` (which only holds the last minute)
+        #: and is reset exclusively by :meth:`_roll_day`.
+        self._orders_today: int = 0
         self._day_start_equity: float | None = None
         self._peak_equity: float | None = None
         self._day_key: str | None = None
@@ -74,7 +78,10 @@ class RiskManager:
         day = time.strftime("%Y-%m-%d", time.localtime(self._clock()))
         if day != self._day_key:
             self._day_key = day
+            # The per-minute window and the daily counter are reset together:
+            # a new trading day starts with a clean order budget.
             self._order_times.clear()
+            self._orders_today = 0
             self._day_start_equity = float(self.portfolio.equity)
             self._peak_equity = self._day_start_equity
 
@@ -112,25 +119,52 @@ class RiskManager:
 
     @property
     def total_exposure(self) -> float:
-        """Total absolute market value of open positions, as a fraction of equity."""
+        """Gross market value of open positions, as a fraction of equity.
+
+        The exposure is *gross*: long and short positions are added up
+        instead of netted out.  A hedged book still carries risk, so the
+        total-exposure limit must see the full notional.
+        """
         equity = float(self.portfolio.equity)
         if equity <= 0:
             return 1.0
-        return float(self.portfolio.market_value) / equity
+        return float(self._gross_market_value()) / equity
 
     def market_exposure(self, token_id: str) -> float:
         equity = float(self.portfolio.equity)
         if equity <= 0:
             return 1.0
         position = self.portfolio.positions.get(token_id)
-        if position is None:
+        if position is None or position.size == 0:
             return 0.0
-        return abs(float(position.market_value)) / equity
+        mark = position.last_mark or position.avg_price
+        if mark is None or mark <= 0:
+            return 0.0
+        return float(abs(position.size) * mark) / equity
+
+    def _gross_market_value(self) -> Decimal:
+        """Total notional of all open positions (absolute size * mark)."""
+        total = ZERO
+        for position in self.portfolio.positions.values():
+            if position.size == 0:
+                continue
+            mark = position.last_mark or position.avg_price
+            if mark is None or mark <= 0:
+                continue
+            total += abs(position.size) * mark
+        return total
 
     # -- order-rate limits --------------------------------------------------
     def register_order(self) -> None:
         self._roll_day()
         self._order_times.append(self._clock())
+        self._orders_today += 1
+
+    @property
+    def orders_today(self) -> int:
+        """Number of orders placed during the current trading day."""
+        self._roll_day()
+        return self._orders_today
 
     @property
     def orders_last_minute(self) -> int:
@@ -142,7 +176,13 @@ class RiskManager:
 
     # -- portfolio updates --------------------------------------------------
     def apply_fill(self, fill: Fill) -> None:
-        """Update cash and position state after a fill (avg-cost accounting)."""
+        """Update cash and position state after a fill (avg-cost accounting).
+
+        The average price of a position is only changed when the position is
+        *opened*, *increased* or *flipped*.  A partial reduction leaves the
+        average price untouched - mixing the exit price into the average of
+        the remaining size would shift every later stop-loss calculation.
+        """
         position = self.portfolio.position(fill.token_id)
         size = fill.size
         price = fill.price
@@ -158,10 +198,12 @@ class RiskManager:
                 position.realized_pnl += realized
                 self.portfolio.realized_pnl += realized
                 position.size += size
-                if position.size < 0:
-                    position.avg_price = price
-                elif position.size == 0:
+                if position.size == 0:
                     position.avg_price = ZERO
+                elif position.size > 0:
+                    # The position flipped from short to long: the residual
+                    # opens a new long at the fill price.
+                    position.avg_price = price
             self.portfolio.cash -= size * price + fill.fee
         else:
             if position.size <= 0:
@@ -177,6 +219,8 @@ class RiskManager:
                 if position.size == 0:
                     position.avg_price = ZERO
                 elif position.size < 0:
+                    # The position flipped from long to short: the residual
+                    # opens a new short at the fill price.
                     position.avg_price = price
             self.portfolio.cash += size * price - fill.fee
 
@@ -188,24 +232,24 @@ class RiskManager:
 
         The limit is expressed as a *market value* (fraction of equity).  A
         trade that increases the position may only use the headroom that is
-        left; a trade that reduces the position (closing a long or covering a
-        short) may always close the whole position and may then open a new one
-        up to the same limit.
+        left.
+
+        This bot trades spot: a sell can only *reduce* an existing long
+        position, it can never open a short.  The headroom of a sell is
+        therefore the size of the long position that may be closed - zero
+        when there is nothing to sell.
         """
         equity = self.portfolio.equity
         if equity <= 0 or price <= 0:
             return ZERO
+        position = self.portfolio.positions.get(token_id)
+        if side is Side.SELL:
+            if position is None or position.size <= 0:
+                return ZERO
+            return position.size
         cap_value = equity * Decimal(str(self.config.max_position_per_market))
         cap_shares = cap_value / price
-        position = self.portfolio.positions.get(token_id)
         current = abs(position.size) if position is not None else ZERO
-        reducing = position is not None and (
-            (side is Side.BUY and position.size < 0) or (side is Side.SELL and position.size > 0)
-        )
-        if reducing:
-            # Closing the position is always allowed; on top of that the trade
-            # may open a new position up to the same limit.
-            return current + cap_shares
         return max(ZERO, cap_shares - current)
 
     def size_order(
@@ -219,24 +263,45 @@ class RiskManager:
     ) -> Decimal:
         """Compute the number of shares for a trade.
 
-        The base size comes from a fixed-fractional risk model: the capital
-        risked per trade is ``equity * risk_per_trade`` and the stop distance
-        is ``max_price_deviation`` of the entry price.  The result is then
-        capped by
+        For a **buy** the requested size comes from two independent limits:
+
+        * the *target notional* - ``weight`` is the fraction of the bankroll
+          the model asked for, so the target notional is
+          ``equity * weight``;
+        * the *risk budget* - the capital that may be lost on the trade is
+          ``equity * risk_per_trade``; with a stop at ``max_price_deviation``
+          away from the entry that supports
+          ``equity * risk_per_trade / stop_distance`` shares.
+
+        The smaller of the two wins.  The result is then capped by
 
         * the per-market exposure limit,
         * the visible liquidity (``depth``) times ``max_book_participation`` -
           an order that swallows the book pays far more than the touch price,
         * the per-order size limit,
         * the available cash (buys only).
+
+        For a **sell** the order reduces an existing long position: the
+        de-risking trade is sized by the position itself and the risk budget
+        does not apply (a sell cannot add risk).
         """
         equity = self.portfolio.equity
         if equity <= 0 or price <= 0:
             return ZERO
 
-        risk_amount = equity * Decimal(str(self.config.risk_per_trade)) * Decimal(str(max(0.0, weight)))
+        weight = max(0.0, min(1.0, float(weight)))
         stop_distance = max(Decimal(str(self.config.max_price_deviation)) * price, Decimal("0.01"))
-        shares = risk_amount / stop_distance
+
+        if side is Side.SELL:
+            position = self.portfolio.positions.get(token_id)
+            if position is None or position.size <= 0:
+                return ZERO
+            shares = position.size
+        else:
+            risk_amount = equity * Decimal(str(self.config.risk_per_trade))
+            risk_shares = risk_amount / stop_distance
+            target_shares = equity * Decimal(str(weight)) / price
+            shares = min(target_shares, risk_shares)
 
         # Cap by per-market exposure limit.
         shares = min(shares, self.market_headroom(side=side, price=price, token_id=token_id))
@@ -261,36 +326,47 @@ class RiskManager:
         return _quantize_size(shares, self.config.size_quantum)
 
     # -- limit checks -------------------------------------------------------
-    def check_limits(self) -> None:
-        """Raise if a portfolio-level limit is breached."""
+    def check_limits(self, *, reducing: bool = False) -> None:
+        """Raise if a portfolio-level limit is breached.
+
+        Args:
+            reducing: ``True`` when the order *reduces* the risk of the
+                account (closing a long, covering a short).  De-risking
+                orders are always allowed: a circuit breaker must never lock
+                the bot into the position that triggered it.
+        """
         self._roll_day()
-        if self.daily_loss_fraction > self.config.max_daily_loss:
+        if not reducing:
+            if self.daily_loss_fraction > self.config.max_daily_loss:
+                raise RiskViolation(
+                    "max_daily_loss",
+                    f"daily loss {self.daily_loss_fraction:.2%} exceeds limit {self.config.max_daily_loss:.2%}",
+                    context={"daily_pnl": self.daily_pnl},
+                )
+            if self.drawdown > self.config.max_drawdown:
+                raise RiskViolation(
+                    "max_drawdown",
+                    f"drawdown {self.drawdown:.2%} exceeds limit {self.config.max_drawdown:.2%}",
+                    context={"drawdown": self.drawdown},
+                )
+            if self.total_exposure > self.config.max_total_exposure:
+                raise RiskViolation(
+                    "max_total_exposure",
+                    f"total exposure {self.total_exposure:.2%} exceeds limit {self.config.max_total_exposure:.2%}",
+                    context={"exposure": self.total_exposure},
+                )
+        # The daily budget is checked *before* the per-minute budget: the
+        # per-minute window slides, so a burst of orders would otherwise trip
+        # the minute limit long before the daily limit can ever be reached.
+        if self.orders_today >= self.config.max_orders_per_day:
             raise RiskViolation(
-                "max_daily_loss",
-                f"daily loss {self.daily_loss_fraction:.2%} exceeds limit {self.config.max_daily_loss:.2%}",
-                context={"daily_pnl": self.daily_pnl},
-            )
-        if self.drawdown > self.config.max_drawdown:
-            raise RiskViolation(
-                "max_drawdown",
-                f"drawdown {self.drawdown:.2%} exceeds limit {self.config.max_drawdown:.2%}",
-                context={"drawdown": self.drawdown},
-            )
-        if self.total_exposure > self.config.max_total_exposure:
-            raise RiskViolation(
-                "max_total_exposure",
-                f"total exposure {self.total_exposure:.2%} exceeds limit {self.config.max_total_exposure:.2%}",
-                context={"exposure": self.total_exposure},
+                "max_orders_per_day",
+                f"{self.orders_today} orders today (limit {self.config.max_orders_per_day})",
             )
         if self.orders_last_minute >= self.config.max_orders_per_minute:
             raise RiskViolation(
                 "max_orders_per_minute",
                 f"{self.orders_last_minute} orders in the last minute (limit {self.config.max_orders_per_minute})",
-            )
-        if len(self._order_times) >= self.config.max_orders_per_day:
-            raise RiskViolation(
-                "max_orders_per_day",
-                f"{len(self._order_times)} orders today (limit {self.config.max_orders_per_day})",
             )
 
     def evaluate(
@@ -304,8 +380,18 @@ class RiskManager:
     ) -> RiskDecision:
         """Run every portfolio-level check for a proposed order."""
         decision = RiskDecision(approved=True, size=size)
+        position = self.portfolio.positions.get(token_id)
+        position_size = position.size if position is not None else ZERO
+
+        # A sell reduces an existing long position; a buy covers an existing
+        # short.  Both are de-risking trades and stay allowed while the
+        # portfolio-level circuit breakers are tripped.
+        reducing = (side is Side.SELL and position_size > 0) or (
+            side is Side.BUY and position_size < 0
+        )
+
         try:
-            self.check_limits()
+            self.check_limits(reducing=reducing)
         except RiskViolation as exc:
             decision.reject(exc.rule, str(exc), **exc.context)
             self._record_block(decision)
@@ -321,6 +407,26 @@ class RiskManager:
             decision.reject("no_equity", "portfolio equity is not positive")
             self._record_block(decision)
             return decision
+
+        if side is Side.SELL:
+            # Spot trading cannot go short: a sell must reduce a long
+            # position that actually exists.
+            if position_size <= 0:
+                decision.reject(
+                    "no_position_to_sell",
+                    f"cannot sell {token_id}: there is no long position to reduce",
+                    position_size=float(position_size),
+                )
+                self._record_block(decision)
+                return decision
+            if size > position_size:
+                decision.reject(
+                    "sell_exceeds_position",
+                    f"sell size {size} exceeds the long position of {position_size}",
+                    position_size=float(position_size),
+                )
+                self._record_block(decision)
+                return decision
 
         if side is Side.BUY:
             reserve = self.portfolio.cash * Decimal(str(self.config.min_cash_reserve))
@@ -348,22 +454,32 @@ class RiskManager:
             self._record_block(decision)
             return decision
 
-        projected_exposure_value = self.portfolio.market_value + size * price
-        if side is Side.SELL:
-            position = self.portfolio.positions.get(token_id)
-            if position is not None and position.size > 0:
-                # Closing a long position reduces the exposure.
-                projected_exposure_value = max(
-                    Decimal(0), self.portfolio.market_value - size * price
+        if not reducing:
+            gross = self._gross_market_value()
+            if side is Side.BUY:
+                projected_exposure_value = gross + size * price
+            else:
+                projected_exposure_value = max(ZERO, gross - size * price)
+            exposure_limit = equity * Decimal(str(self.config.max_total_exposure))
+            if projected_exposure_value > exposure_limit:
+                decision.reject(
+                    "max_total_exposure",
+                    f"exposure {projected_exposure_value:.2f} would exceed {exposure_limit:.2f}",
                 )
-        exposure_limit = equity * Decimal(str(self.config.max_total_exposure))
-        if projected_exposure_value > exposure_limit:
-            decision.reject(
-                "max_total_exposure",
-                f"exposure {projected_exposure_value:.2f} would exceed {exposure_limit:.2f}",
-            )
-            self._record_block(decision)
-            return decision
+                self._record_block(decision)
+                return decision
+
+            # ``max_leverage`` caps the gross notional of the account
+            # relative to the equity (1.0 == spot, no leverage).
+            leverage_limit = equity * Decimal(str(self.config.max_leverage))
+            if projected_exposure_value > leverage_limit:
+                decision.reject(
+                    "max_leverage",
+                    f"gross exposure {projected_exposure_value:.2f} would exceed "
+                    f"{leverage_limit:.2f} (max_leverage {self.config.max_leverage})",
+                )
+                self._record_block(decision)
+                return decision
 
         return decision
 

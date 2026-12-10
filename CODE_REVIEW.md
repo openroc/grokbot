@@ -1,0 +1,345 @@
+# grokbot v1.0.0 代码审查报告
+
+| 项目 | 内容 |
+| --- | --- |
+| 审查对象 | `src/grokbot`（48 个 Python 模块）+ `tests/`（基线 249 passed） |
+| 版本 | `v1.0.0`（tag object `8c32586` → commit `4143189`），仓库仅有一次初始提交 |
+| 审查日期 | 2026-12-10 |
+| 审查方式 | 主会话逐文件通读 + 2 个并行 verifier 子代理交叉核验 + 对每条候选缺陷做可执行复现 |
+| 审查约束 | 只读（未修改任何源码、未提交、未推送）；所有外部依赖以假 transport / 假 session 复现（本机无 `api.x.ai`、`api.binance.com` 网络） |
+
+---
+
+## 结论摘要
+
+共记录 **28 条可复现缺陷**：Critical 3 条、High 10 条、Medium 11 条、Low 4 条。
+
+其中最要紧的是三条内核缺陷，它们直接推翻项目 README 与 `docs/` 承诺的两条核心性质——**fail-closed 风控**与**降级不阻塞主循环**：
+
+1. **执行层把所有订单数量硬编码压到 2 位小数**（`execution/engine.py:212`）。BTC 这类高价币的最小下单量是 `0.001`，被压成 `0.00` 后直接被 `min_order_size` 守卫拒绝——**BTC 完全无法开仓，同样无法平仓**。而 `risk.size_quantum`（默认 `0.001`）本身是配好的、并在 `config.py` 里做了校验，却因为执行层的这一次多余量化而彻底失效。
+2. **无持仓时 `SELL` 会建立裸空仓**（`execution/engine.py:198-210`）。这是一个 Binance **现货**机器人，现货不可做空，但代码允许凭空开出负仓位并且现金凭空增加。
+3. **风控在熔断后禁止自己减仓**。`max_daily_loss` / `max_total_exposure` 触发后，连保护性平仓（CLOSE）都会被同一套风控规则拒绝；更糟的是 `app.py:409` 在平仓失败后**无条件删掉该仓位的止损位**，仓位从此彻底失去保护。
+
+其余高频失效点：kill switch 文件格式异常会让整个机器人崩溃；每日 token 预算永不跨日重置且耗尽时完全静默；告警 dry-run 日志把 Telegram token 与飞书/Slack webhook 原文打进日志；新闻相关性对真实交易对符号（`BTCUSDT`）恒为 0，导致新闻/情绪链路整体失效。
+
+---
+
+## 严重度定义
+
+| 级别 | 含义 |
+| --- | --- |
+| **critical** | 使机器人无法在其目标市场正常交易，或破坏账户记账/风控语义 |
+| **high** | 破坏 README/`docs/` 明示的安全承诺（fail-closed、不中断、不泄密），或使某条业务链路恒定失效 |
+| **medium** | 功能可用但语义错误、配置失效，或在特定输入下产生错误结论 |
+| **low** | 口径/可观测性/线程安全等次级问题 |
+
+---
+
+# Critical
+
+- **[severity: critical] 执行层硬编码 2 位小数量化，把 BTC 等高价币的下单量压成 0** — `src/grokbot/execution/engine.py:212-215`（相关：`src/grokbot/risk/manager.py:261`）
+
+  **Trigger**：`engine._build_order` 在拿到 `risk.size_order()` 返回的数量后，先执行 `size.quantize(Decimal("0.01"), ROUND_DOWN)`，再套用 `risk.size_quantum`。`size_order` 末尾已按 `size_quantum`（默认 `0.001`）正确量化过一次，但执行层的这次 2 位小数量化发生在其之前，把精度直接抹掉。
+
+  **Impact**：BTC 价格 60000、bankroll 1000 时，风控算出的下单量为 `0.003` → 被压成 `0.00` → 命中 `min_order_size` 守卫被拒；`CLOSE` 走同一路径（`engine.py:200` 取 `abs(position.size)`），小仓位同样变成 `0.00` 而**无法平仓**。也就是说机器人对 BTC 这类主流标的既不能开仓也不能止损。实测：
+
+  ```
+  ok=False rule=min_order_size reason=size 0.00 below 0.001
+  ```
+
+  **Remediation**：删除 `engine.py:212` 的 `quantize(Decimal("0.01"))`，只保留按 `size_quantum` 的量化；数量精度应由 `risk.size_quantum` 与交易所 `LOT_SIZE` 过滤器单一来源决定。
+
+- **[severity: critical] 无持仓时 SELL 会建立裸空仓（现货机器人做空）** — `src/grokbot/execution/engine.py:198-210`（相关：`src/grokbot/risk/manager.py:200-209,336-344`）
+
+  **Trigger**：模型给出 `SELL` 提案，而该 symbol 当前无持仓。`_build_order` 对非 `CLOSE` 动作一律走 `risk.size_order(side=SELL, ...)`；`market_headroom` 在 `position is None` 时 `current=0`、`reducing=False`，返回完整的 `cap_shares`，即允许开出一个全新空头。`risk.evaluate` 只检查敞口上限，不检查"卖之前是否有多头"。
+
+  **Impact**：在 Binance 现货上这会直接被交易所拒单（`reduceOnly` 不适用、无对应持仓）；在 paper 模式下则产生真实的错误账：实测卖出 0.10 ETH（@2000）后 `position.size = -0.1`、`cash = 1199.9`、`equity = 999.9`——现金凭空增加 200，持仓为负。空仓还会污染 `total_exposure`、`market_headroom`、止损计算与审计流水。
+
+  **Remediation**：在 `risk.evaluate` 中显式区分"平多"与"开空"：无多头持仓的 `SELL` 必须拒绝（现货）或改为 `CLOSE`；`market_headroom` 对 `SELL` 且无多头时返回 0。
+
+- **[severity: critical] `total_exposure` 用净市值计算，总敞口上限形同虚设** — `src/grokbot/risk/manager.py:113-119`（相关：`src/grokbot/models.py:283-289`、`risk/manager.py:356-364`）
+
+  **Trigger**：`Portfolio.market_value` = `sum(p.size * p.last_mark)`，即多空**净额**；`total_exposure` = 该净值 / equity。`evaluate()` 里的 `projected_exposure_value` 同样基于净额。
+
+  **Impact**：一旦账户同时存在多头和空头（上一条缺陷使空头很容易产生），二者相互抵消：实测毛敞口 186000 时 `total_exposure` 报 `0.0`，`max_total_exposure`（默认 60%）永远不会触发。风控看到的是"没有敞口"，实际风险敞口却是名义值的数倍。
+
+  **Remediation**：`total_exposure` 与 `projected_exposure_value` 改用毛额 `sum(abs(p.size) * mark)`；单 market 的敞口同样按毛额计。
+
+---
+
+# High
+
+- **[severity: high] `max_orders_per_day` 永远不可能触发** — `src/grokbot/risk/manager.py:285-294`（相关：`risk/manager.py:135-141`）
+
+  **Trigger**：`check_limits()` 先求值 `self.orders_last_minute`——这个 property **有副作用**，会把 `_order_times` 这个 deque 里超过 60 秒的记录 `popleft` 掉；紧接着第 290 行用 `len(self._order_times) >= self.config.max_orders_per_day` 判断，但此时 deque 里只剩最近 1 分钟的记录。
+
+  **Impact**：`max_orders_per_day`（默认 200）实际阈值变成了"1 分钟内 200 单"，而 1 分钟上限本身是 10 单——两者不可能同时满足。每日下单量限制完全无效，bot 可以在一天内无限次下单（只受每分钟 10 单和循环节流约束）。
+
+  **Remediation**：把"最近一分钟"与"今日累计"拆成两个独立计数（今日计数只在 `_roll_day()` 里清零），不要复用同一个被裁剪的 deque。
+
+- **[severity: high] 风控熔断后禁止自己减仓，保护性平仓被同一套风控规则拒绝** — `src/grokbot/risk/manager.py:264-294` + `src/grokbot/execution/engine.py:116-128`（相关：`src/grokbot/app.py:370-417`）
+
+  **Trigger**：日亏损超过 `max_daily_loss` 或总敞口超过 `max_total_exposure` 后，`engine.execute` 对**任何**订单（包括 `CLOSE`）先调 `risk.evaluate` → `check_limits()` → 直接 `RiskViolation` → 订单被拒。
+
+  **Impact**：熔断状态下机器人无法减仓、无法止损、无法平掉亏损仓位，只能继续持有敞口——风控从"限制风险"变成"锁死风险"。实测拒绝规则为 `max_daily_loss` / `max_total_exposure`。
+
+  **Remediation**：`check_limits` 对减仓方向（平多、减仓）放行；敞口与日亏检查只应作用于**增加**风险的订单。
+
+- **[severity: high] 保护性平仓失败后止损位被无条件删除，仓位永久失去保护** — `src/grokbot/app.py:407-409`（相关：`app.py:419-431`）
+
+  **Trigger**：`_protective_exits` 执行平仓信号后，**不检查** `result.ok` 就执行 `self._protective.pop(symbol, None)`。
+
+  **Impact**：只要平仓因任何原因被拒（上一条的熔断拒绝、守卫 `min_order_size`、行情过期导致的 `no_price`、下单失败），该仓位的 stop-loss / take-profit 记录就被删除。而 `_remember_protective_levels` 只在**下一次成功开仓**时才会重建止损位——持仓期间不会重建。结果是仓位还在、止损没了，而且没有任何告警区分"已平仓"和"平仓被拒"（`app.py:410-416` 无论成败都发 `protective exit` 告警）。
+
+  **Remediation**：仅在 `result.ok` 为真时移除保护位；失败时保留并重试，同时把"平仓被拒"作为 `critical` 级别告警上报。
+
+- **[severity: high] 畸形 kill-switch 文件抛 ValueError，整个交易循环崩溃；写入非原子且解析失败按"未拉起"处理（fail-open）** — `src/grokbot/killswitch.py:44-51,54-70,73-78`（相关：`src/grokbot/app.py:594`）
+
+  **Trigger**：`read_state` 用 `try/except (OSError, ValueError)` 包住了 `json.loads`，但 `KillSwitchState.from_dict` 在 **try 之外**（`killswitch.py:70`），其中 `timestamp=float(data.get("timestamp") or 0.0)` 对字符串时间戳（如 `"2026-12-10"`）抛 `ValueError`。`app.run()` 第 594 行调用 `_check_kill_switch()` 时没有 try 包裹。
+
+  **Impact**：实测 `ValueError: could not convert string to float: '2026-12-10'` 直接抛出 `read_state` → 整个 bot 崩溃退出（而不是"拒绝交易"）。反向问题同样存在：`write_state` 用 `write_text` 非原子写（`killswitch.py:77`），进程在写入中途被杀会留下半截 JSON；此后 `read_state` 走到 `json.loads` 失败分支 → 返回"未拉起"状态 → **kill switch fail-open，机器人在人工已拉下急停开关的情况下继续交易**。
+
+  **Remediation**：`from_dict` 放进同一个 try 内并对非法值做兜底；解析失败必须按 **engaged=True** 处理（fail-closed）；`write_state` 改为写临时文件 + `os.replace` 原子替换。
+
+- **[severity: high] 每日 token 预算从不跨日重置，且耗尽时完全静默** — `src/grokbot/llm/grok.py:137-141,188-199,309-316`
+
+  **Trigger**：`reset_daily_budget()` 在整个 `src/` 中**没有任何调用点**（全仓 grep 仅命中定义处）。`_check_budget` 用累计的 `self._stats["total_tokens"]` 与 `daily_token_budget` 比较，跨天后计数不归零。此外 `decide()` 的 `except BudgetExceededError` 分支（`grok.py:309-316`）既不增加 `self._stats["errors"]`，也不打任何日志——而同一函数里其它所有异常分支都会 `logger.warning` + `errors += 1`。
+
+  **Impact**：实测统计为 `{'errors': 0, 'budget_exhausted': 1}`——预算耗尽后机器人**静默停摆**：所有决策都降级为 HOLD，但日志、监控计数器、告警链路里看不到任何异常，`errors` 恒为 0，运维无法察觉"模型已停止工作"。第二天零点预算也不会恢复，机器人永久瘫痪。
+
+  **Remediation**：在主循环每日切换处调用 `reset_daily_budget()`；`BudgetExceededError` 分支必须 `errors += 1` 并 `logger.warning`，同时触发告警。
+
+- **[severity: high] dry-run 告警日志把 Telegram token、飞书/Slack webhook 原文打进日志** — `src/grokbot/alerts.py:87-91`（相关：`alerts.py:109-132,135-162`）
+
+  **Trigger**：`_WebhookChannel._post` 在 `dry_run` 分支直接 `logger.info("[dry-run] %s alert -> %s: %s", self.name, self.url, text)`，而 `self.url` 对 Telegram 是 `f"{TELEGRAM_API}/bot{bot_token}/sendMessage"`（`alerts.py:155`），对飞书/Slack 就是完整 webhook URL。
+
+  **Impact**：实测输出 `grokbot.alerts [dry-run] telegram alert -> https://api.telegram.org/bot123456:SECRET-TOKEN/sendMessage: ...`。任何能读日志的人（日志文件、告警转发、日志聚合平台）都能直接拿到机器人 token 并以该 bot 身份发消息；飞书/Slack webhook 同样可直接被用于向群里发任意消息。`dry_run` 恰是默认与推荐的上线前配置。
+
+  **Remediation**：dry-run 日志中把 URL 脱敏（只保留 host 与路径，token 段替换为 `***`）；真实发送路径的异常日志也要检查是否回显了 URL。
+
+- **[severity: high] K 线 `high`/`low`/`volume` 为 None 时抛 TypeError，整个交易周期中断** — `src/grokbot/features/indicators.py:209-221`
+
+  **Trigger**：循环里只有 `close` 被 try/except 保护（`indicators.py:214-217`），而 `highs.append(float(candle.get("high", close_value)))`（第 219 行）在键存在但值为 `None` 时执行 `float(None)` → `TypeError`，没有任何捕获。
+
+  **Impact**：任意一根 K 线缺 `high` 即抛出未捕获异常。`compute_indicators` 由 `SnapshotBuilder.build` 调用，位于 `app.step()` 的 try 之外（`app.py:307`）→ 抛错后整个交易周期 abort，该 symbol 本轮完全不参与决策；若发生在 `_protective_exits` 之前，还会连带影响止损检查。
+
+  **Remediation**：`high`/`low`/`volume` 采用与 `close` 相同的"解析失败则跳过该根 K 线"的处理，或在缺值时回退到 `close`。
+
+- **[severity: high] 新闻相关性对真实交易对符号恒为 0，整个新闻/情绪链路失效** — `src/grokbot/intel/news.py:37-55,139-150,153-184`（相关：`config.py` 的 `GROKBOT_SYMBOLS`）
+
+  **Trigger**：`SYMBOL_ALIASES` 只按裸 ticker 索引（`"BTC"`、`"ETH"`…），而 `_keywords_for` 用 `SYMBOL_ALIASES.get(upper, ())`，`upper` 是配置里的完整交易对（`BTCUSDT`）→ 永远命中不到别名表。
+
+  **Impact**：实测 `relevance(item, ['BTCUSDT']) = 0.0`，而 `relevance(item, ['BTC']) = 0.5`。由于 `min_relevance` 默认 0.2，按真实配置（`BTCUSDT`/`ETHUSDT`…）过滤后新闻集合恒为空 → 提示词里的 `news` 段永远是空的，`has_news` 触发器永不触发，情绪分析也永远拿不到输入。整条资讯链路在生产配置下静默失效。
+
+  **Remediation**：`_keywords_for` 先剥离交易对后缀（`BTCUSDT` → `BTC`）再查别名表，或在别名表里补全带后缀的键。
+
+- **[severity: high] 未成交的 LIMIT 单在 paper 模式阻塞主循环 30 秒** — `src/grokbot/execution/engine.py:250-270`（相关：`config.py` 的 `execution.order_timeout_s`）
+
+  **Trigger**：`_collect_fills` 在 `wait_for_fills=True` 且订单状态为 `LIVE` 时，用 `time.monotonic()` 轮询到 `deadline = now + order_timeout_s`（默认 30 秒）为止。
+
+  **Impact**：实测一个不成交的 LIMIT 单让单次 `engine.execute` 耗时 **30.1 秒**。paper/live 模式下这发生在主交易循环内 → 行情刷新、止损检查、模型调用全部被挂起 30 秒。在波动行情中，单个未成交单就足以让机器人错过止损触发点。
+
+  **Remediation**：paper 模式不应等待成交（回测里已经用 `wait_for_fills=False`）；live 模式下等待应放在独立线程或由后续轮询异步收集，不应阻塞交易循环。
+
+- **[severity: high] 工具调用响应被直接丢弃，模型永远无法完成多轮推理，永久 HOLD** — `src/grokbot/llm/grok.py:268-284,348-361`（相关：`src/grokbot/app.py:155-161`）
+
+  **Trigger**：模型返回 `tool_calls` 时，`message["content"]` 通常为 `None`；`chat()` 把 `content` 归一为 `""`，`decide()` 随即 `json.loads("")` → `ValueError` → 返回 `degraded=True`、无决策。`run_tool_loop` 在全仓无调用点，工具循环从未被执行。
+
+  **Impact**：任何触发工具调用的场景（模型想先看行情快照再决定）都会降级为 HOLD，而日志里只有一句 `invalid decision json`——运维会误判为"模型输出格式不稳定"，实际是工具协议根本没接通。
+
+  **Remediation**：在 `decide()` 中检测 `result.tool_calls` 并转入工具循环（执行工具后把结果追加进 messages 再请求一次）；`content` 为空但存在 `tool_calls` 时不得按 JSON 解析失败处理。
+
+---
+
+# Medium
+
+- **[severity: medium] 单一熔断器不按 host 隔离，模型侧故障会熔断交易所行情链路** — `src/grokbot/http.py:54-93,136-137,192-210`
+
+  **Trigger**：`ResilientSession` 持有单个 `CircuitBreaker` 实例，所有请求（x.ai、Binance、告警 webhook）共用。`record_failure` 累加的是同一个计数器。
+
+  **Impact**：x.ai 连续返回 5 次 5xx → 熔断器打开 → 同一 session 上的 Binance 行情请求全部被 `CircuitOpenError` 拒绝 → 机器人拿不到行情、无法交易，而故障源其实在模型侧。影响面被放大到整个网络层。
+
+  **Remediation**：按 host（或按客户端实例）各持一个熔断器。
+
+- **[severity: medium] Grok 客户端改写共享 `ResilientSession` 的超时，污染 Binance 与告警请求** — `src/grokbot/llm/grok.py:155-171`（第 163 行）
+
+  **Trigger**：`_default_transport` 里执行 `session.timeout_s = timeout_s`，而 `self._session` 在注入时是 app 与 Binance/告警共享的那个实例。
+
+  **Impact**：模型请求一旦把 session 超时改成 30 秒，交易所行情与告警 webhook 的超时也随之变成 30 秒（或反向），请求耗时行为失去控制；且这是对共享对象的隐式全局副作用，调用方不可见。
+
+  **Remediation**：给模型调用单独建 session，或改为按请求传 timeout（`ResilientSession.post` 已支持的话就不要写回实例属性）。
+
+- **[severity: medium] 提示词里的新闻条目重复且来源单一** — `src/grokbot/llm/prompts.py:132-135`（相关：`prompts.py:83-87,109-113`，`src/grokbot/decision.py:298-304`）
+
+  **Trigger**：`decision.py` 同时把 `snapshot.news` 放进 `context`（经 `MarketSnapshot.to_context()`）和独立的 `request.news` 参数；`build_messages` 又执行 `merged["news"] + news` 并截断到 `MAX_NEWS=10`。
+
+  **Impact**：同一批新闻在上下文里被拼接两遍。6 条新闻时截断后的结果是 `[n3,n4,n5,n6,n1,n2,n3,n4,n5,n6]`——近一半槽位是重复条目，真正被模型看到的独立新闻只有 5 条左右。
+
+  **Remediation**：`build_messages` 里对 news 做去重（按 id）后再截断；或二选一——要么只用 context 里的 news，要么只传独立参数。
+
+- **[severity: medium] 空头部分平仓后平均成本记错** — `src/grokbot/risk/manager.py:166-181`
+
+  **Trigger**：`Side.SELL` 分支在 `position.size <= 0` 时执行 `total_cost = position.avg_price * abs(position.size) + price * size`、`position.size -= size`，随后 `position.avg_price = total_cost / abs(position.size)`。
+
+  **Impact**：空头部分回补时，`total_cost` 里混入了回补价，但分母是**回补后**的剩余空头量，均价被系统性压低。实测：入场价 2000 的 0.2 空头回补一半后，剩余 0.1 空头的 `avg_price` 变成 1990，而正确值应为 2000。后续的止损/止盈判定（`risk/manager.py:396` 的 `(mark - avg_price) * size`）因此全部偏移。
+
+  **Remediation**：部分减仓不应改动均价。均价只在仓位方向翻转或归零时更新。
+
+- **[severity: medium] `suggested_position_pct` 语义错位：模型的"占总资金百分比"被当作"占总敞口上限百分比"** — `src/grokbot/decision.py:82-93,152`（相关：`src/grokbot/llm/schema.py:172-173`）
+
+  **Trigger**：schema 描述 `suggested_position_pct` 为"as a fraction of the bankroll"，提示词也要求模型给资金占比；但 `size_weight()` 计算的是 `pct / max_position_per_market`（默认 cap=0.25），再被 `risk.size_order` 当作**风险预算的权重**（`equity × risk_per_trade × weight`）使用。
+
+  **Impact**：实测（bankroll=1000，ETH@2000）：
+
+  | 模型请求 | 实际 weight | 实际名义 | 请求名义 |
+  | --- | --- | --- | --- |
+  | 5% | 0.20 | 40（4%） | 50 |
+  | 10% | 0.40 | 80（8%） | 100 |
+  | 25% | 1.00 | 200（20%） | 250 |
+  | 50% | 1.00 | 200（20%） | 500 |
+  | 100% | 1.00 | 200（20%） | 1000 |
+
+  即：所有 ≥25% 的请求被截成同一个尺寸，模型无法表达更大仓位；而 25% 以下的请求又系统性偏小（只有请求值的 0.8 倍）。
+
+  **Remediation**：明确单一语义。若坚持"占总资金百分比"，`size_weight` 应直接用 `pct`，并由 `risk.size_order` 按目标名义金额反推数量；`max_position_per_market` 作为独立上限在 `risk.evaluate` 里拦截，而不是混进 weight 换算。
+
+- **[severity: medium] `screen_decision` 不校验 `take_profit` 方向** — `src/grokbot/decision.py:120-160`（对照：`decision.py:70-79`）
+
+  **Trigger**：对 `stop_loss` 有 `stop_on_correct_side()` 校验（BUY 要求 stop < price、SELL 要求 stop > price），但 `take_profit` 完全没有对称校验。
+
+  **Impact**：模型给出 `BUY` + `take_profit=100`（远低于入场价）也会被放行；该值随后写入 `signal.metadata["take_profit"]` 并被 `app._remember_protective_levels` 记为止盈位 → 一旦价格回落到 100 附近，机器人会把它当成"止盈触发"而平仓，实际是止损。语义反转且无告警。
+
+  **Remediation**：为 `take_profit` 增加对称的方向校验（BUY 要求 tp > price，SELL 要求 tp < price），不满足即降级为 HOLD。
+
+- **[severity: medium] 价格移动触发器基准价每周期刷新，几乎永不触发** — `src/grokbot/triggers.py:131-134,168-175`（相关：`src/grokbot/app.py:345-352`）
+
+  **Trigger**：`app._should_evaluate` 在每次 `gate.should_evaluate()` **之后**无条件调用 `gate.note_price(symbol, price)`，把基准价覆盖成当前价。于是 `should_evaluate` 中的 `move = abs(price - previous) / previous` 比较的是"本周期 vs 上周期"，而不是"本周期 vs 60 秒前"。
+
+  **Impact**：文档描述的是"价格相对近期移动超过 `event_price_move_pct`（默认 5%）"，实际要求 5% 的跳空必须发生在**一个轮询周期内**（秒级）。实测 5% / 60 秒的价格移动从未触发该触发器 → 模型只在定时器触发时被调用，价格异动这条最重要的唤醒路径形同虚设。
+
+  **Remediation**：`note_price` 只在触发器真正命中时更新基准，或另设一个带时间戳的价格历史，用 `now - 60s` 的价格作比较基准。
+
+- **[severity: medium] `risk.stop_loss_pct` 只在回测中生效，实盘/模拟盘链路从不调用** — `src/grokbot/risk/manager.py:376-397`（相关：`src/grokbot/simulation/backtest.py:193`、`src/grokbot/app.py:370-417`）
+
+  **Trigger**：`RiskManager.stop_loss_signals(marks)` 全仓**只有回测引擎调用**；`app.py` 的 `_protective_exits` 只认模型给出的 `signal.metadata["stop_loss"]` / `take_profit`，从不参考 `risk.stop_loss_pct`。
+
+  **Impact**：`stop_loss_pct`（默认 2%）在真实交易链路中完全无效——实盘的风控止损完全依赖模型自己在提案里给出 `stop_loss`。同时回测与实盘的行为不一致：回测有固定比例止损，实盘没有，因此**回测结果系统性乐观**，不能用来验证实盘策略（这恰好是本项目"自研回测"的核心卖点）。
+
+  **Remediation**：在 `app._protective_exits` 中同时应用 `risk.stop_loss_signals`；或者把 `stop_loss_pct` 从配置中移除并明确文档说明止损只由模型提供。
+
+- **[severity: medium] 回测指标口径错误：`signals_generated` 恒等于处理过的行情数，`signals_actionable` 把止损单也算作策略信号** — `src/grokbot/simulation/backtest.py:233-235`（相关：`backtest.py:190-202,210-214`）
+
+  **Trigger**：`signals_generated=steps`（`steps` 是行情条数，与策略是否产生信号无关）；`signals_actionable=sum(1 for o in orders if o.ok)` 统计的是**所有成交订单**，其中包含 `risk.stop_loss_signals` 产生的保护性平仓。`exposure_ratio` 用"权益发生变化的步数占比"计算（`backtest.py:210-216`），与"仓位敞口占比"不是一回事。
+
+  **Impact**：回测报告里的策略行为指标全部失真：策略可能一个信号都没产生，`signals_generated` 仍显示为 N；止损单被计成"可执行信号"，虚高模型表现；`exposure_ratio` 数值无意义。
+
+  **Remediation**：分别统计 `strategy_signals`、`strategy_signals_actionable`、`protective_exits`；`exposure_ratio` 改用 `sum(|position value|)/equity` 的时间加权平均。
+
+- **[severity: medium] 写工具黑名单漏项，且 `ensure_read_only` 只校验常量列表而非实际发送的工具集** — `src/grokbot/llm/tools.py:14-33,156-163`
+
+  **Trigger**：`WRITE_TOOL_NAMES` 只含 `place_order / create_order / cancel_order / set_leverage / transfer / withdraw`，缺少 `update_order / submit_order / market_order / buy_btc / sell_eth / set_stop_loss / close_position` 等常见命名；`ensure_read_only` 校验的是模块常量 `READ_ONLY_TOOLS`，而不是实际随请求发出的工具集合。
+
+  **Impact**：只要将来在 `READ_ONLY_TOOLS` 中加入一个名称不在黑名单里的写工具，`ensure_read_only` 仍会放行，安全检查形同虚设。
+
+  **Remediation**：`ensure_read_only` 应对**传入的工具列表**逐个校验；黑名单改为按前缀 + 显式名单双层匹配，并补齐上述命名。
+
+- **[severity: medium] 四个已定义、已校验却从未接线的配置项** — `src/grokbot/config.py:55-61,170-190,285,339`
+
+  **Trigger**：以下配置在 `config.py` 中定义并做了 `validate()` 校验，但全仓没有任何读取点：
+
+  | 配置项 | 默认值 | 状态 |
+  | --- | --- | --- |
+  | `risk.cooldown_after_stop_s` | 1800.0 | 止损后应冷却 30 分钟，实际无冷却 |
+  | `risk.max_leverage` | 1.0 | 只在审计记录里回填（`app.py:480`），不参与任何校验 |
+  | `grok.price_band_pct` | 0.02 | 不影响提示词内容 |
+  | `intel.use_grok_sentiment` | False | 情绪分析链路恒不启用 |
+
+  **Impact**：运维改这些值没有任何效果，却被 `config.py` 的校验逻辑和文档口径暗示为生效项；尤其 `cooldown_after_stop_s`（止损后冷却）缺失会让机器人止损后立刻重新进场。
+
+  **Remediation**：要么接线，要么从配置模板与文档中移除（`GROKBOT_XAI_API_KEY` 已属后者，见文末"文档已声明"一节）。
+
+---
+
+# Low
+
+- **[severity: low] 情绪摘要算出来了但进不了提示词** — `src/grokbot/llm/prompts.py:21-33`（对照：`src/grokbot/models.py:247,250-266`）
+
+  **Trigger**：`SUPPORTED_KEYS` 不含 `sentiment`，而 `MarketSnapshot.to_context()` 会输出 `"sentiment": dict(self.sentiment)`。`render_context` 按 `SUPPORTED_KEYS` 白名单过滤 → `sentiment` 键被丢弃。
+
+  **Impact**：情绪分析（若有实现）计算的成本全部浪费，模型永远看不到情绪信号。
+
+  **Remediation**：把 `sentiment` 加入 `SUPPORTED_KEYS`，或在文档中说明情绪不进入提示词。
+
+- **[severity: low] 审计库 sqlite 连接未设 `check_same_thread=False`，跨线程写入会抛 ProgrammingError** — `src/grokbot/audit.py:145`
+
+  **Trigger**：`sqlite3.connect(self.path, isolation_level=None)` 使用默认的 `check_same_thread=True`；`AuditStore` 的写入方法都在 `self._lock` 保护下执行，但 sqlite 的线程检查发生在**连接**层面，锁并不能绕过它。
+
+  **Impact**：只要有一个审计写入发生在非创建线程（例如告警回调线程、行情回调线程），就会抛 `sqlite3.ProgrammingError: SQLite objects created in a thread can only be used in that same thread`，丢失该条审计记录（取决于调用方是否捕获）。
+
+  **Remediation**：`sqlite3.connect(self.path, isolation_level=None, check_same_thread=False)`。
+
+- **[severity: low] 未标记仓位的 `market_value` 静默返回 0** — `src/grokbot/models.py:217-221`（相关：`models.py:283-289`）
+
+  **Trigger**：`Position.market_value` 在 `last_mark is None` 时返回 `Decimal(0)`。
+
+  **Impact**：`Portfolio.equity = cash + market_value` 会把"没有市价"当成"市值为零"，敞口与权益在标记之前被低估。引擎在 `engine.py:105-106` 会先标记再评估，所以主链路暂时安全，但任何绕过该路径的调用（审计、快照构建、单元测试外的新代码）都会读到偏小的权益。
+
+  **Remediation**：无标记时应回退到 `avg_price`（或显式抛错），而不是 0。
+
+- **[severity: low] 错误监控的滑动窗口没有成功路径复位，且阈值命中后每次错误都会重复告警** — `src/grokbot/monitoring.py:54-68,70-73`
+
+  **Trigger**：`record_success()`（清空滑动窗口）在 `src/` 中**没有任何调用点**；`record_error` 在 `window_count >= threshold` 时**每次都**调用 `raise_alert`。
+
+  **Impact**：`ErrorMonitor` 实际是"累计计数"而非"滑动窗口"：一次故障风暴过后，接下来 5 分钟内的每一条错误都会各发一次 `error_rate` 告警，形成告警风暴；文档中"成功即复位"的语义没有实现。
+
+  **Remediation**：在成功的关键操作后调用 `record_success()`；告警加去重/冷却（同一 `kind` 在窗口内只发一次）。
+
+---
+
+# 复现方法
+
+所有缺陷均可用下列方式在无外网条件下复现（假 transport / 假 session）。基线：
+
+```powershell
+$py='H:\MovedFolders\.minimax\sessions\mvs_6f8be6316110401c9fc256e52e4daafa\workspace\.venv\Scripts\python.exe'
+$w='H:\MovedFolders\.minimax\sessions\mvs_609324ca8db0402289727624fac6991f\workspace'
+$env:PYTHONPATH="$w\src"
+
+# 全量测试基线
+& $py -m pytest "$w\tests" -q 2>&1 | Select-Object -Last 4
+```
+
+关键复现（脚本已写入工作区 `_tmp_review_pct.py` 等临时文件，可直接重跑）：
+
+| 缺陷 | 复现要点 | 实测输出 |
+| --- | --- | --- |
+| C1 数量量化清零 | 构造 `BTCUSDT` @60001 的 OrderBook，`RiskManager.size_order` → `ExecutionEngine.execute` | `ok=False rule=min_order_size size=0.00` |
+| C2 裸空仓 | 无持仓时对 ETH 发 SELL | `position.size=-0.1 cash=1199.9 equity=999.9` |
+| C3 敞口净额 | 多空对冲 | `total_exposure=0.0`（毛敞口 186000） |
+| H1 日单上限 | 连续 300 次 `register_order()` 后 `check_limits()` | PASS（未触发 `max_orders_per_day`） |
+| H4 kill switch | 写入 `{"engaged":true,"timestamp":"2026-12-10"}` 后 `read_state()` | `ValueError: could not convert string to float` |
+| H5 预算耗尽 | `_check_budget` 越界后 `decide()` | `{'errors': 0, 'budget_exhausted': 1}`（无日志） |
+| H6 密钥泄露 | `TelegramChannel('123456:SECRET-TOKEN','chat-1',dry_run=True).send(...)` | `[dry-run] telegram alert -> https://api.telegram.org/bot123456:SECRET-TOKEN/sendMessage` |
+| H7 指标异常 | 一根 K 线 `high=None` | `TypeError: float() argument must be a string or a real number, not 'NoneType'` |
+| H8 新闻相关性 | `relevance(item, ['BTCUSDT'])` vs `['BTC']` | `0.0` vs `0.5` |
+| H9 阻塞 30 秒 | paper 模式提交不成交 LIMIT 单 | `elapsed=30.1s` |
+| M5 仓位语义 | 见正文表格 | 25%/50%/100% 三种请求得到同一名义 200 |
+
+---
+
+# 已确认为「文档已声明」而非缺陷的事项
+
+以下能力在 PRD/需求中提及但未实现，且**文档中已明确声明**，因此不计入缺陷清单：
+
+- Discord 告警通道、人工审批门控、撤单重挂、对账流程。
+- `config.py` 模块 docstring 中提到的 `GROKBOT_XAI_API_KEY` 环境变量（实现中确无此变量，但文档已注明）。
+
+---
+
+# 建议修复顺序
+
+1. **先修 C1、C2、C3**——它们决定了机器人能否在目标市场正确交易；三者都在 10 行以内的改动范围内。
+2. **再修 H2 / H3**（熔断时允许减仓 + 平仓失败保留止损位）——这是 fail-closed 承诺的反面，风险敞口最大。
+3. **然后修 H4 / H5**（kill switch 的 fail-closed 与原子写、token 预算的跨日重置与告警）——这两条决定"机器人停下来"这件事本身是否可靠。
+4. **H6 / H7 / H8** 分别是泄密、崩溃、功能恒空，需要在首次真实运行前修复。
+5. Medium 与 Low 可以在第二轮迭代处理；其中 **M8（`stop_loss_pct` 未接线）** 建议与回测口径修正（M9）一并处理，否则回测结论对实盘没有参考价值。

@@ -19,6 +19,9 @@ from .logging_setup import get_logger
 
 logger = get_logger("monitoring")
 
+#: Alert kind used when the sliding error window exceeds the threshold.
+ALERT_KIND_ERROR_RATE = "error_rate"
+
 
 @dataclass
 class Alert:
@@ -50,18 +53,32 @@ class ErrorMonitor:
     _events: deque[tuple[float, str]] = field(default_factory=deque, repr=False)
     _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
     _alerts: list[Alert] = field(default_factory=list, repr=False)
+    #: Alert kinds that already fired for the current sliding window.
+    _alerted: set[str] = field(default_factory=set, repr=False)
 
     def record_error(self, kind: str, detail: str = "", **context: Any) -> int:
-        """Record one error; returns the number of errors in the current window."""
+        """Record one error; returns the number of errors in the current window.
+
+        An alert kind fires at most once per sliding window: a storm of
+        failures produces a single alert instead of one per error.  A new
+        alert is raised once the window slides (the storm ages out of it) or
+        after :meth:`record_success` reset the monitor.
+        """
         now = time.time()
         with self._lock:
             self.counters[kind] += 1
             self._events.append((now, kind))
             self._prune(now)
             window_count = len(self._events)
-        if window_count >= self.threshold:
+            if window_count < self.threshold:
+                # The window slid below the threshold: the next crossing alerts.
+                self._alerted.clear()
+            should_alert = window_count >= self.threshold and ALERT_KIND_ERROR_RATE not in self._alerted
+            if should_alert:
+                self._alerted.add(ALERT_KIND_ERROR_RATE)
+        if should_alert:
             self.raise_alert(
-                "error_rate",
+                ALERT_KIND_ERROR_RATE,
                 f"{window_count} errors in the last {self.window_s:.0f}s (threshold {self.threshold})",
                 {"errors_in_window": window_count, "latest": detail, **context},
             )
@@ -71,6 +88,7 @@ class ErrorMonitor:
         """Reset the rolling window after a successful operation."""
         with self._lock:
             self._events.clear()
+            self._alerted.clear()
 
     def raise_alert(self, kind: str, message: str, context: dict[str, Any] | None = None) -> Alert:
         """Emit an alert (counter + callback + webhook)."""
@@ -118,4 +136,4 @@ class ErrorMonitor:
             }
 
 
-__all__ = ["ErrorMonitor", "Alert"]
+__all__ = ["ALERT_KIND_ERROR_RATE", "ErrorMonitor", "Alert"]

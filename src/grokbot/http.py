@@ -14,6 +14,7 @@ import threading
 import time
 from dataclasses import dataclass
 from typing import Any, Mapping
+from urllib.parse import urlsplit
 
 import requests
 
@@ -23,6 +24,72 @@ from .logging_setup import get_logger
 logger = get_logger("http")
 
 RETRYABLE_STATUS = {408, 425, 429, 500, 502, 503, 504}
+
+#: Substrings that mark a path segment as credential-like.
+_CREDENTIAL_HINTS = (
+    "bot",
+    "token",
+    "secret",
+    "webhook",
+    "hook",
+    "services",
+    "password",
+    "signature",
+    "auth",
+)
+
+#: Minimum length of a path segment that is considered a credential.
+_CREDENTIAL_SEGMENT_LEN = 16
+
+
+def _looks_like_credential(segment: str) -> bool:
+    """Return ``True`` when a URL path segment may carry a secret."""
+    lowered = segment.lower()
+    if len(segment) >= _CREDENTIAL_SEGMENT_LEN:
+        return True
+    return any(hint in lowered for hint in _CREDENTIAL_HINTS)
+
+
+def redact_url(url: str) -> str:
+    """Return a log-safe representation of ``url``.
+
+    The scheme and the host are preserved, the query string and the fragment
+    are dropped and every credential-like path segment is replaced by ``***``.
+    The result never contains the original secret.
+    """
+    if not url:
+        return ""
+    try:
+        parts = urlsplit(url)
+    except ValueError:  # pragma: no cover - malformed URL
+        return "***"
+
+    netloc = parts.netloc
+    if "@" in netloc:
+        netloc = netloc.rsplit("@", 1)[1]
+
+    segments = [segment for segment in parts.path.split("/") if segment]
+    if segments and any(_looks_like_credential(segment) for segment in segments):
+        path = "/" + "/".join("***" for _ in segments)
+    else:
+        path = parts.path
+
+    redacted = ""
+    if parts.scheme:
+        redacted += f"{parts.scheme}://{netloc}"
+    elif netloc:
+        redacted += netloc
+    redacted += path
+    if parts.query:
+        redacted += "?***"
+    return redacted
+
+
+def _scrub(text: str, url: str) -> str:
+    """Replace ``url`` inside ``text`` with its redacted form."""
+    if not text or not url:
+        return text
+    return text.replace(url, redact_url(url))
 
 
 class RateLimiter:
@@ -108,7 +175,7 @@ class Response:
         try:
             return json.loads(self.text)
         except ValueError as exc:
-            raise ApiError(f"invalid JSON from {self.url}: {exc}") from exc
+            raise ApiError(f"invalid JSON from {redact_url(self.url)}: {exc}") from exc
 
 
 class ResilientSession:
@@ -134,7 +201,11 @@ class ResilientSession:
         self.backoff_base_s = backoff_base_s
         self.backoff_max_s = backoff_max_s
         self.limiter = RateLimiter(rate_limit_per_s)
-        self.breaker = CircuitBreaker(circuit_failure_threshold, circuit_reset_s)
+        self.circuit_failure_threshold = circuit_failure_threshold
+        self.circuit_reset_s = circuit_reset_s
+        self._breakers: dict[str, CircuitBreaker] = {}
+        self._breaker_lock = threading.Lock()
+        self._last_breaker: CircuitBreaker | None = None
         self.proxy = proxy
         self.user_agent = user_agent
         self._sleep = sleep
@@ -154,9 +225,26 @@ class ResilientSession:
     def delete(self, url: str, **kwargs: Any) -> Response:
         return self.request("DELETE", url, **kwargs)
 
-    def request(self, method: str, url: str, *, params=None, json=None, headers=None, **kwargs: Any) -> Response:
-        """Perform an HTTP request with retries; raises on unrecoverable errors."""
-        self.breaker.allow()
+    def request(
+        self,
+        method: str,
+        url: str,
+        *,
+        params=None,
+        json=None,
+        headers=None,
+        timeout: float | None = None,
+        **kwargs: Any,
+    ) -> Response:
+        """Perform an HTTP request with retries; raises on unrecoverable errors.
+
+        ``timeout`` overrides :attr:`timeout_s` for this single call only; the
+        session default is left untouched.
+        """
+        breaker = self.breaker_for(url)
+        breaker.allow()
+        effective_timeout = self.timeout_s if timeout is None else timeout
+        safe_url = redact_url(url)
         last_error: Exception | None = None
 
         for attempt in range(self.max_retries + 1):
@@ -169,15 +257,24 @@ class ResilientSession:
                     params=params,
                     json=json,
                     headers=headers,
-                    timeout=self.timeout_s,
+                    timeout=effective_timeout,
                     **kwargs,
                 )
             except requests.exceptions.Timeout as exc:
-                last_error = TransportError(f"timeout after {self.timeout_s}s calling {method} {url}: {exc}")
-                logger.warning("HTTP timeout (attempt %d/%d) %s %s", attempt + 1, self.max_retries + 1, method, url)
+                last_error = TransportError(
+                    f"timeout after {effective_timeout}s calling {method} {safe_url}: {_scrub(str(exc), url)}"
+                )
+                logger.warning(
+                    "HTTP timeout (attempt %d/%d) %s %s", attempt + 1, self.max_retries + 1, method, safe_url
+                )
             except requests.exceptions.RequestException as exc:
-                last_error = TransportError(f"network error calling {method} {url}: {exc}")
-                logger.warning("HTTP network error (attempt %d/%d) %s %s: %s", attempt + 1, self.max_retries + 1, method, url, exc)
+                last_error = TransportError(
+                    f"network error calling {method} {safe_url}: {_scrub(str(exc), url)}"
+                )
+                logger.warning(
+                    "HTTP network error (attempt %d/%d) %s %s: %s",
+                    attempt + 1, self.max_retries + 1, method, safe_url, _scrub(str(exc), url),
+                )
             else:
                 elapsed = time.monotonic() - started
                 response = Response(
@@ -189,27 +286,29 @@ class ResilientSession:
                 )
                 self.stats["requests"] += 1
                 if raw.status_code < 400:
-                    self.breaker.record_success()
+                    breaker.record_success()
                     return response
                 if raw.status_code in RETRYABLE_STATUS and attempt < self.max_retries:
                     self.stats["retries"] += 1
                     delay = self._backoff(attempt, raw.headers.get("Retry-After"))
                     logger.warning(
                         "HTTP %s from %s %s - retrying in %.2fs (attempt %d/%d)",
-                        raw.status_code, method, url, delay, attempt + 1, self.max_retries,
+                        raw.status_code, method, safe_url, delay, attempt + 1, self.max_retries,
                     )
                     self._sleep(delay)
                     continue
                 # Non-retryable or retries exhausted -> decide how to surface it.
                 if raw.status_code == 429:
-                    self.breaker.record_failure()
-                    raise RateLimitError(f"rate limited by {url} (HTTP 429) after {attempt + 1} attempt(s)")
+                    breaker.record_failure()
+                    raise RateLimitError(
+                        f"rate limited by {safe_url} (HTTP 429) after {attempt + 1} attempt(s)"
+                    )
                 if raw.status_code >= 500:
-                    self.breaker.record_failure()
-                    raise TransportError(f"server error {raw.status_code} from {url}")
-                self.breaker.record_success()
+                    breaker.record_failure()
+                    raise TransportError(f"server error {raw.status_code} from {safe_url}")
+                breaker.record_success()
                 raise ApiError(
-                    f"API error {raw.status_code} from {method} {url}: {raw.text[:400]}",
+                    f"API error {raw.status_code} from {method} {safe_url}: {raw.text[:400]}",
                     status_code=raw.status_code,
                     payload=raw.text,
                 )
@@ -219,8 +318,39 @@ class ResilientSession:
                 self._sleep(self._backoff(attempt))
 
         self.stats["failures"] += 1
-        self.breaker.record_failure()
-        raise last_error or TransportError(f"request failed: {method} {url}")
+        breaker.record_failure()
+        raise last_error or TransportError(f"request failed: {method} {safe_url}")
+
+    # -- circuit breakers --------------------------------------------------
+    def breaker_for(self, url: str) -> CircuitBreaker:
+        """Return the circuit breaker that guards ``url``.
+
+        Every host (netloc) gets its own breaker so a failing endpoint never
+        blocks requests to a different host.
+        """
+        host = urlsplit(url).netloc.lower() or "__default__"
+        with self._breaker_lock:
+            breaker = self._breakers.get(host)
+            if breaker is None:
+                breaker = CircuitBreaker(self.circuit_failure_threshold, self.circuit_reset_s)
+                self._breakers[host] = breaker
+            self._last_breaker = breaker
+            return breaker
+
+    @property
+    def breaker(self) -> CircuitBreaker:
+        """The most recently used circuit breaker (backwards compatibility)."""
+        with self._breaker_lock:
+            if self._last_breaker is None:
+                self._last_breaker = CircuitBreaker(self.circuit_failure_threshold, self.circuit_reset_s)
+                self._breakers.setdefault("__default__", self._last_breaker)
+            return self._last_breaker
+
+    @property
+    def breakers(self) -> dict[str, CircuitBreaker]:
+        """The per-host circuit breakers, keyed by netloc."""
+        with self._breaker_lock:
+            return dict(self._breakers)
 
     # -- helpers -----------------------------------------------------------
     def _backoff(self, attempt: int, retry_after: str | None = None) -> float:
@@ -236,4 +366,11 @@ class ResilientSession:
         self.session.close()
 
 
-__all__ = ["ResilientSession", "Response", "RateLimiter", "CircuitBreaker", "RETRYABLE_STATUS"]
+__all__ = [
+    "ResilientSession",
+    "Response",
+    "RateLimiter",
+    "CircuitBreaker",
+    "RETRYABLE_STATUS",
+    "redact_url",
+]

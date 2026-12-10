@@ -60,8 +60,10 @@ def test_buy_proposal_becomes_a_signal():
 
 
 def test_sell_proposal_uses_the_bid():
+    # A sell is priced at the bid (40.0); its take profit has to sit below
+    # that price, so it is 30.0 here.
     signal = screen_decision(
-        proposal(action="SELL", stop_loss=45.0), snapshot(), risk_config()
+        proposal(action="SELL", stop_loss=45.0, take_profit=30.0), snapshot(), risk_config()
     )
     assert signal.action is Action.SELL
     assert signal.price == 40.0
@@ -99,9 +101,12 @@ def test_hold_action_stays_hold():
 
 
 def test_size_weight_is_capped():
+    # ``suggested_position_pct`` is a fraction of the bankroll and is used
+    # directly; the per-market cap is enforced by the risk manager, not by
+    # the weight.
     risk = risk_config()
     risk.max_position_per_market = 0.25
-    assert size_weight(0.125, risk) == pytest.approx(0.5)
+    assert size_weight(0.125, risk) == pytest.approx(0.125)
     assert size_weight(10.0, risk) == 1.0
     assert size_weight(-1.0, risk) == 0.0
 

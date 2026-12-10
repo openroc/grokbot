@@ -12,6 +12,8 @@ File format (JSON)::
 from __future__ import annotations
 
 import json
+import os
+import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -43,38 +45,69 @@ class KillSwitchState:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "KillSwitchState":
-        """Build a state from a decoded JSON object."""
+        """Build a state from a decoded JSON object.
+
+        A malformed or missing timestamp falls back to ``0.0`` instead of
+        raising: a broken timestamp must never take the trading loop down.
+        """
+        raw_timestamp = data.get("timestamp")
+        try:
+            timestamp = float(raw_timestamp) if raw_timestamp is not None else 0.0
+        except (TypeError, ValueError):
+            timestamp = 0.0
         return cls(
             engaged=bool(data.get("engaged", False)),
             reason=str(data.get("reason", "")),
-            timestamp=float(data.get("timestamp") or 0.0),
+            timestamp=timestamp,
         )
 
 
 def read_state(path: str | Path = DEFAULT_PATH) -> KillSwitchState:
     """Read the kill-switch file.
 
-    A missing or unreadable file means "not engaged" - the bot must still
-    start when the file does not exist yet.
+    A *missing* file means "not engaged" - the bot must still start when the
+    file does not exist yet.  A file that exists but cannot be understood
+    (invalid JSON, not an object, invalid values) means the opposite: the
+    switch is engaged.  Failing open would silently resume trading while the
+    operator believes the bot is stopped, so a broken file stops the bot.
     """
     file_path = Path(path)
     if not file_path.exists():
         return KillSwitchState()
     try:
         data = json.loads(file_path.read_text(encoding="utf-8"))
-    except (OSError, ValueError) as exc:
-        logger.warning("could not read kill switch file %s: %s", file_path, exc)
-        return KillSwitchState()
-    if not isinstance(data, dict):
-        return KillSwitchState()
-    return KillSwitchState.from_dict(data)
+        if not isinstance(data, dict):
+            raise ValueError(f"expected a JSON object, got {type(data).__name__}")
+        return KillSwitchState.from_dict(data)
+    except (OSError, ValueError, TypeError) as exc:
+        reason = f"kill switch file unreadable ({exc}); failing safe"
+        logger.error("%s: %s", reason, file_path)
+        return KillSwitchState(engaged=True, reason=reason, timestamp=time.time())
 
 
 def write_state(state: KillSwitchState, path: str | Path = DEFAULT_PATH) -> KillSwitchState:
-    """Write the kill-switch file."""
+    """Write the kill-switch file atomically.
+
+    The payload is written to a temporary file in the same directory and then
+    moved into place with :func:`os.replace`, so a crash mid-write can never
+    leave a truncated (unparseable) file behind.
+    """
     file_path = Path(path)
     file_path.parent.mkdir(parents=True, exist_ok=True)
-    file_path.write_text(json.dumps(state.to_dict(), indent=2), encoding="utf-8")
+    payload = json.dumps(state.to_dict(), indent=2)
+    handle, tmp_name = tempfile.mkstemp(
+        dir=str(file_path.parent), prefix=f".{file_path.name}.", suffix=".tmp"
+    )
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(handle, "w", encoding="utf-8") as stream:
+            stream.write(payload)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(tmp_path, file_path)
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
     return state
 
 

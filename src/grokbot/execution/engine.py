@@ -19,7 +19,7 @@ blocked it - nothing is silently swallowed.
 from __future__ import annotations
 
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from decimal import Decimal
 from typing import Any
 
@@ -74,9 +74,19 @@ class ExecutionEngine:
         self.monitor = monitor
         self.settings = settings
         self._sleep = sleep
+        #: When ``True`` an accepted order that does not fill immediately
+        #: stays open and its fills are collected asynchronously by
+        #: :meth:`poll_open_fills`.  When ``False`` the order is pulled right
+        #: away (the venue has no queue to wait for).  The engine never
+        #: blocks the trading loop in either mode.
         self.wait_for_fills = wait_for_fills
         self.consecutive_failures = 0
         self.stats = {"submitted": 0, "filled": 0, "rejected": 0, "failed": 0, "blocked": 0}
+        #: Fills already applied per order (keeps the accounting idempotent
+        #: when an order is polled several times).
+        self._applied: dict[str, Decimal] = {}
+        #: Wall-clock time at which an order was accepted but not filled.
+        self._resting_since: dict[str, float] = {}
 
     # -- public API --------------------------------------------------------
     def execute(
@@ -159,16 +169,74 @@ class ExecutionEngine:
 
         self.consecutive_failures = 0
         fills = self._collect_fills(order, ack)
-        for fill in fills:
-            self.risk.apply_fill(fill)
-        result.fills = fills
-        result.ok = bool(fills) and fills[0].size >= order.size
-        result.reason = "" if result.ok else "partially filled"
-        if fills:
+        new_fills = self._apply_new_fills(order.client_order_id, fills)
+        result.fills = new_fills
+        filled_size = sum((f.size for f in fills), Decimal(0))
+        result.ok = filled_size > 0 and filled_size >= order.size
+        if result.ok:
+            result.reason = ""
             self.stats["filled"] += 1
-        if ack.status is OrderStatus.MATCHED:
             self.guards.resolve_open(order.client_order_id)
+            self._forget(order.client_order_id)
+        elif filled_size > 0:
+            result.reason = "partially filled"
+            result.rule = "partially_filled"
+            self.stats["filled"] += 1
+            self._resting_since[order.client_order_id] = time.monotonic()
+        else:
+            # Accepted but still resting: the fills are collected later by
+            # ``poll_open_fills``.  The trading loop is never blocked.
+            result.reason = "order accepted, awaiting fills"
+            result.rule = "order_resting"
+            self._resting_since[order.client_order_id] = time.monotonic()
+
+        if ack.status is OrderStatus.LIVE and not self.wait_for_fills:
+            # There is no queue to wait for in the synchronous mode, so the
+            # order is pulled right away instead of blocking the loop.
+            if self.settings.execution.cancel_on_timeout:
+                self.broker.cancel_order(order.client_order_id)
+            self.guards.resolve_open(order.client_order_id)
+            self._forget(order.client_order_id)
         return result
+
+    def poll_open_fills(self) -> list[Fill]:
+        """Collect the fills of orders that are still resting.
+
+        The broker is asked once per open order; whatever has been filled
+        since the last call is applied to the portfolio.  Orders that have
+        been resting for longer than ``execution.order_timeout_s`` are
+        cancelled.  The method never blocks.
+        """
+        collected: list[Fill] = []
+        for client_order_id in list(self.guards.open_orders):
+            state = self.broker.get_state(client_order_id)
+            if state is None:
+                continue
+            new_fills = self._apply_new_fills(client_order_id, list(state.fills))
+            if new_fills:
+                collected.extend(new_fills)
+                self.stats["filled"] += 1
+                logger.info(
+                    "collected %d fill(s) for %s", len(new_fills), client_order_id
+                )
+            if state.status in (OrderStatus.MATCHED, OrderStatus.CANCELED, OrderStatus.REJECTED):
+                self.guards.resolve_open(client_order_id)
+                self._forget(client_order_id)
+                continue
+            since = self._resting_since.get(client_order_id)
+            timeout = self.settings.execution.order_timeout_s
+            if since is not None and (time.monotonic() - since) >= timeout:
+                if self.settings.execution.cancel_on_timeout:
+                    try:
+                        self.broker.cancel_order(client_order_id)
+                    except Exception:  # noqa: BLE001 - best effort
+                        logger.exception("failed to cancel resting order %s", client_order_id)
+                logger.warning(
+                    "cancelling resting order %s after %.0fs", client_order_id, timeout
+                )
+                self.guards.resolve_open(client_order_id)
+                self._forget(client_order_id)
+        return collected
 
     def cancel_all_open(self) -> int:
         """Cancel every open order (used on shutdown / kill switch)."""
@@ -181,9 +249,34 @@ class ExecutionEngine:
                 logger.exception("failed to cancel order %s", client_order_id)
             finally:
                 self.guards.resolve_open(client_order_id)
+                self._forget(client_order_id)
         return cancelled
 
     # -- internals ---------------------------------------------------------
+    def _forget(self, client_order_id: str) -> None:
+        """Drop the bookkeeping of a finished order."""
+        self._applied.pop(client_order_id, None)
+        self._resting_since.pop(client_order_id, None)
+
+    def _apply_new_fills(self, client_order_id: str, fills: list[Fill]) -> list[Fill]:
+        """Apply the fills that have not been applied yet (idempotent)."""
+        if not fills:
+            return []
+        skip = self._applied.get(client_order_id, Decimal(0))
+        new_fills: list[Fill] = []
+        for fill in fills:
+            if skip >= fill.size:
+                skip -= fill.size
+                continue
+            take = fill.size - skip
+            skip = Decimal(0)
+            partial = replace(fill, size=take)
+            self.risk.apply_fill(partial)
+            new_fills.append(partial)
+        self._applied[client_order_id] = self._applied.get(client_order_id, Decimal(0)) + sum(
+            (f.size for f in new_fills), Decimal(0)
+        )
+        return new_fills
     def _build_order(
         self, signal: Signal, *, book: OrderBook | None, reference_price: Decimal | None
     ) -> Order:
@@ -199,8 +292,22 @@ class ExecutionEngine:
             position = self.risk.portfolio.positions.get(signal.token_id)
             size = abs(position.size) if position else Decimal(0)
             side = Side.SELL if (position and position.size > 0) else Side.BUY
+            if size <= 0:
+                raise RiskViolation(
+                    "no_position_to_close",
+                    f"cannot close {signal.token_id}: there is no open position",
+                )
         else:
             side = Side.BUY if signal.action is Action.BUY else Side.SELL
+            if side is Side.SELL:
+                # Spot trading cannot go short: a sell must reduce a long
+                # position that actually exists.
+                position = self.risk.portfolio.positions.get(signal.token_id)
+                if position is None or position.size <= 0:
+                    raise RiskViolation(
+                        "no_position_to_sell",
+                        f"cannot sell {signal.token_id}: there is no long position to reduce",
+                    )
             size = self.risk.size_order(
                 side=side,
                 price=price,
@@ -209,7 +316,9 @@ class ExecutionEngine:
                 depth=_visible_depth(book, side),
             )
 
-        size = size.quantize(Decimal("0.01"), rounding="ROUND_DOWN")
+        # The size precision is defined by ``risk.size_quantum`` alone (and by
+        # the exchange filters).  Rounding to two decimals here would turn a
+        # valid BTC size of 0.003 into 0.00 and make the order unsendable.
         if self.risk.config.size_quantum:
             quantum = Decimal(str(self.risk.config.size_quantum))
             size = (size / quantum).to_integral_value(rounding="ROUND_DOWN") * quantum
@@ -248,23 +357,15 @@ class ExecutionEngine:
         return None, attempts, last_error or "order submission failed"
 
     def _collect_fills(self, order: Order, ack: OrderAck) -> list[Fill]:
-        """Gather fills from the broker, waiting for completion when needed."""
+        """Read the fills the broker already knows about (never blocks).
+
+        Waiting for a fill inside the trading loop would stall the market-data
+        refresh and the stop-loss checks for the whole timeout window, so the
+        engine never waits here.  Resting orders are collected later by
+        :meth:`poll_open_fills`.
+        """
         state = self.broker.get_state(order.client_order_id)
         fills = list(state.fills) if state is not None else []
-        deadline = time.monotonic() + self.settings.execution.order_timeout_s
-        while (
-            self.wait_for_fills
-            and not fills
-            and ack.status is OrderStatus.LIVE
-            and time.monotonic() < deadline
-        ):
-            self._sleep(0.2)
-            state = self.broker.get_state(order.client_order_id)
-            if state is None:
-                break
-            fills = list(state.fills)
-            if state.status in (OrderStatus.MATCHED, OrderStatus.CANCELED, OrderStatus.REJECTED):
-                break
         if not fills and ack.filled_size > 0:
             fills = [
                 Fill(
@@ -276,14 +377,6 @@ class ExecutionEngine:
                     venue="live",
                 )
             ]
-        if ack.status is OrderStatus.LIVE and (
-            not self.wait_for_fills or time.monotonic() >= deadline
-        ):
-            # The order is still resting.  In the synchronous (backtest) mode
-            # there is no queue to wait for, so it is pulled right away.
-            if self.settings.execution.cancel_on_timeout:
-                self.broker.cancel_order(order.client_order_id)
-                self.guards.resolve_open(order.client_order_id)
         return fills
 
 

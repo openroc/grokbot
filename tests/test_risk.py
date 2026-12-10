@@ -65,9 +65,17 @@ def test_fixed_fractional_risk_model_bounds_the_size(manager, portfolio):
 
 
 def test_sizing_scales_with_confidence_weight(manager):
+    # The weight is the fraction of the bankroll the model asked for.  It
+    # only binds while the target notional stays below the risk budget:
+    # equity 1000, price 0.50, stop distance 5% -> the risk budget supports
+    # 1000 * 0.02 / 0.025 = 800 shares, i.e. a weight of 0.4 and above.
     full = manager.size_order(side=Side.BUY, price=Decimal("0.50"), token_id="TOK", weight=1.0)
-    half = manager.size_order(side=Side.BUY, price=Decimal("0.50"), token_id="TOK", weight=0.5)
+    half = manager.size_order(side=Side.BUY, price=Decimal("0.50"), token_id="TOK", weight=0.1)
     assert half < full
+    # weight 0.1 -> 1000 * 0.1 / 0.50 = 200 shares
+    assert half == Decimal("200.000")
+    # weight 1.0 -> capped by the 25% per-market limit (250 / 0.50 = 500)
+    assert full == Decimal("500.000")
 
 
 def test_evaluate_rejects_order_above_position_limit(manager, portfolio):
