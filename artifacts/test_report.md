@@ -1,6 +1,6 @@
 # grokbot verification report
 
-- Generated: `2026-12-09T05:45:10+00:00`
+- Generated: `2026-12-12T07:19:55+00:00`
 - Python: `3.12.13`
 - Platform: `Windows 10 (AMD64)`
 - Command: `python scripts/verify.py`
@@ -10,12 +10,12 @@
 | metric | value |
 | --- | --- |
 | exit code | 0 |
-| tests collected | 249 |
-| passed | 249 |
+| tests collected | 337 |
+| passed | 337 |
 | failed | 0 |
 | errors | 0 |
 | skipped | 0 |
-| duration | 6.041 s |
+| duration | 6.049 s |
 
 ### Test files
 
@@ -30,6 +30,10 @@
 | `tests/test_decision.py` | 14/14 passed | |
 | `tests/test_engine.py` | 9/9 passed | |
 | `tests/test_features.py` | 10/10 passed | |
+| `tests/test_fix_intel_triggers.py` | 11/11 passed | |
+| `tests/test_fix_killswitch.py` | 7/7 passed | |
+| `tests/test_fix_llm_http.py` | 36/36 passed | |
+| `tests/test_fix_monitoring_models.py` | 7/7 passed | |
 | `tests/test_guards.py` | 12/12 passed | |
 | `tests/test_http.py` | 9/9 passed | |
 | `tests/test_intel.py` | 18/18 passed | |
@@ -40,6 +44,7 @@
 | `tests/test_marketdata.py` | 6/6 passed | |
 | `tests/test_monitoring.py` | 4/4 passed | |
 | `tests/test_paper_broker.py` | 8/8 passed | |
+| `tests/test_regressions.py` | 27/27 passed | |
 | `tests/test_replay.py` | 9/9 passed | |
 | `tests/test_risk.py` | 13/13 passed | |
 | `tests/test_simulation.py` | 11/11 passed | |
@@ -52,8 +57,8 @@ No failing tests.
 
 | scenario | seed | steps | reject rate | fill ratio | trades | return | max DD | Sharpe | risk blocks | exit |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| calm | 42 | 400 | 0.0 | 1.0 | 28 | -0.38% | 0.99% | -0.428 | 70 | 0 |
-| volatile | 13 | 400 | 0.0 | 1.0 | 9 | -0.43% | 1.68% | -0.120 | 0 | 0 |
+| calm | 42 | 400 | 0.0 | 1.0 | 29 | -0.47% | 1.09% | -0.411 | 70 | 0 |
+| volatile | 13 | 400 | 0.0 | 1.0 | 7 | -0.35% | 1.91% | -0.075 | 0 | 0 |
 | illiquid | 7 | 400 | 0.0 | 1.0 | 0 | 0.00% | 0.00% | 0.000 | 0 | 0 |
 | stressed | 99 | 400 | 0.25 | 0.6 | 0 | 0.00% | 0.00% | 0.000 | 0 | 0 |
 
@@ -61,7 +66,7 @@ No failing tests.
 
 ## Determinism check
 
-- Two consecutive runs of the same seeded simulation produced identical output (sha256[:16] = `6e133cec42174635`).
+- Two consecutive runs of the same seeded simulation produced identical output (sha256[:16] = `03a00ce0fca54d71`).
 
 ## Environment constraints
 

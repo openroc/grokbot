@@ -38,6 +38,22 @@ SIMULATIONS = [
 ]
 
 
+def child_env() -> dict:
+    """Environment for child processes.
+
+    ``src`` is put on ``PYTHONPATH`` so the simulations work even when the
+    package has not been installed with ``pip install -e .``.
+    """
+    env = dict(os.environ)
+    src = str(ROOT / "src")
+    existing = env.get("PYTHONPATH", "")
+    parts = [p for p in existing.split(os.pathsep) if p]
+    if src not in parts:
+        parts.insert(0, src)
+    env["PYTHONPATH"] = os.pathsep.join(parts)
+    return env
+
+
 def run_tests(python: str) -> dict:
     """Run pytest in-process and collect per-test results."""
     import pytest  # noqa: PLC0415 - optional at import time
@@ -110,7 +126,9 @@ def run_simulations(python: str) -> list[dict]:
             "--fill-ratio",
             str(fill_ratio),
         ]
-        proc = subprocess.run(cmd, capture_output=True, text=True, cwd=str(ROOT), timeout=600)
+        proc = subprocess.run(
+            cmd, capture_output=True, text=True, cwd=str(ROOT), timeout=600, env=child_env()
+        )
         entry = {
             "scenario": scenario,
             "seed": seed,
@@ -149,7 +167,9 @@ def check_determinism(python: str) -> dict:
     ]
     outputs = []
     for _ in range(2):
-        proc = subprocess.run(cmd, capture_output=True, text=True, cwd=str(ROOT), timeout=600)
+        proc = subprocess.run(
+            cmd, capture_output=True, text=True, cwd=str(ROOT), timeout=600, env=child_env()
+        )
         outputs.append(proc.stdout)
     return {
         "identical": outputs[0] == outputs[1] and outputs[0].strip() != "",

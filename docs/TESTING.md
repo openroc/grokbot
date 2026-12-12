@@ -9,7 +9,7 @@
 
 | 已验证 | 未验证 |
 | --- | --- |
-| 249 个单元测试全部通过 | **与 `api.x.ai` 的真实连通性** |
+| 337 个单元测试全部通过 | **与 `api.x.ai` 的真实连通性** |
 | 4 个合成场景仿真可复现 | **与 `api.binance.com` 的真实连通性** |
 | 相同种子产生逐字节一致的输出 | **`paper` / `live` 端到端运行** |
 | 外部依赖路径由假 transport / 假 session 覆盖 | 真实交易所的成交、撤单、部分成交行为 |
@@ -30,11 +30,16 @@
 python -m pytest -q
 ```
 
-当前 **249 个用例**全部通过（约 5 秒）。
+当前 **337 个用例**全部通过（约 6 秒）。
 
 ```
-249 passed in 5.31s
+337 passed in 6.07s
 ```
+
+> **不装包也能跑**：`pyproject.toml` 里 `pythonpath = ["src"]`，pytest 会自己把
+> `src` 加进 `sys.path`，所以 `pip install -e .` 不是跑单测的前提。
+> 需要 `pip install -e ".[dev]"` 的只有覆盖率（`pytest-cov`）与 `grokbot`
+> 这个命令行入口。
 
 单个文件 / 单个用例：
 
@@ -81,6 +86,11 @@ python -m pytest --cov=grokbot --cov-report=term-missing
 | `tests/test_http.py` | 限速、退避、熔断器 |
 | `tests/test_marketdata.py` | 采集与陈旧数据检测 |
 | `tests/test_monitoring.py` | 错误窗口 |
+| `tests/test_regressions.py` | 28 条代码审查缺陷的回归用例（毛敞口、减仓放行、挂单不阻塞、冷却、预算重置等） |
+| `tests/test_fix_intel_triggers.py` | 新闻代码归一、指标兜底、触发器价格基准 |
+| `tests/test_fix_killswitch.py` | kill switch 失败即熔断、原子写 |
+| `tests/test_fix_llm_http.py` | 凭据脱敏、熔断按 host、只读工具拦截、新闻去重、情绪摘要 |
+| `tests/test_fix_monitoring_models.py` | 告警去重、持仓市值回退 |
 
 ### 关键测试点
 
@@ -188,6 +198,9 @@ python scripts/verify.py
 
 `verify.py` 的退出码：全部测试通过 + 所有仿真退出码为 0 + 确定性检查通过 → `0`，否则 `1`。
 
+> `verify.py` 会把 `src` 注入到子进程的 `PYTHONPATH` 里，所以即使没有
+> `pip install -e .`，仿真子进程也能 `import grokbot`。
+
 只跑仿真、不跑测试：
 
 ```bash
@@ -263,6 +276,8 @@ python -m pytest -q
 python scripts/verify.py
 ```
 
-在 Windows 10 / CPython 3.12 上的记录：**249 passed in 5.31s**。
+在 Windows 10 / CPython 3.12 上的记录：**337 passed in 6.07s**，
+`scripts/verify.py` 退出码 `0`，同种子仿真的输出 SHA-256 前缀为
+`03a00ce0fca54d71`。
 `artifacts/test_report.md` 里记录了每次运行的环境、Python 版本、
 仿真指标与确定性校验的 SHA-256 前缀，方便第三方 diff。
