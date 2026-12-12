@@ -80,11 +80,18 @@ GROKBOT_XAI_PROXY=none
 | `rate_limit_per_s` | `8.0` | 令牌桶速率 |
 | `circuit_failure_threshold` | `5` | 连续失败多少次打开熔断器 |
 | `circuit_reset_s` | `30.0` | 熔断后多久进入半开状态 |
+| `rate_limit_cooldown_s` | `60.0` | 收到 HTTP 429 后该主机冷却多久（期间一个请求都不发） |
+| `rate_limit_cooldown_max_s` | `300.0` | 连续 429 时冷却的最长上限（每次 429 翻倍） |
 | `proxy` | `null` | 代理，如 `http://127.0.0.1:7890` 或 `socks5://127.0.0.1:1080` |
 | `user_agent` | `grokbot/0.1` | User-Agent |
 
-可重试的 HTTP 状态码：`408, 425, 429, 500, 502, 503, 504`。
-`429` 会走指数退避 + 抖动。
+可重试的 HTTP 状态码：`408, 425, 500, 502, 503, 504`——这些走指数退避 + 抖动。
+
+**HTTP 429 不在其中。** 429 的含义是"你已经太频繁了"，两秒内再打三次只会让限流更严重。
+现在收到 429 时：立刻失败（不再重试）、给该主机挂上 `rate_limit_cooldown_s` 秒的冷却，
+冷却期内该主机的请求**在本地就被拒**（不发网络请求），连续 429 会把冷却翻倍
+（上限 `rate_limit_cooldown_max_s`），一次成功响应会清零。冷却时长优先采用响应头
+`Retry-After`（同样受上限约束）。
 
 **代理**：所有交易所请求（行情、下单）都走 `network.proxy`。
 `requests` 走 SOCKS5 需要额外的 `PySocks`：
@@ -265,10 +272,35 @@ grok:
 | `interval_s` | `900.0` | `> 0` | 定时触发间隔 |
 | `event_price_move_pct` | `0.03` | `(0,1]` | 价格异动阈值 |
 | `event_atr_spike` | `2.5` | — | ATR 尖峰倍数 |
-| `event_news` | `true` | — | 有新闻时触发 |
+| `event_news` | `true` | — | 有**新**出现的相关条目时触发（旧条目不再重复触发） |
 | `position_pnl_threshold_pct` | `0.02` | — | 持仓浮动盈亏阈值 |
 | `min_eval_interval_s` | `60.0` | `≥ 0` | 去抖间隔 |
 | `max_evaluations_per_hour` | `20` | `> 0` | 每小时评测次数上限 |
+
+### 10.1 新闻触发只看「新条目」
+
+`event_news` 的判据是 **「上一次评估之后才出现的条目」**，而不是「回看窗口里有没有条目」。
+
+- **条目标识（新闻键）**：优先用条目的 `url`；没有 URL 时回落成 `source|title`。
+- **已看过的条目会被记住**：每次评估结束后，该 symbol 当前快照里的所有新闻键都被记入
+  「已看过」集合；集合里已经有键的条目**不再**触发下一次评估。
+  于是「一条新闻还留在 `intel.lookback_minutes` 窗口里」不会反复唤醒模型。
+- **每个 symbol 最多记住 500 条**（`triggers.py` 的 `MAX_SEEN_NEWS`），超出后按首次看到的时间
+  淘汰最旧的条目，长时间运行也不会让状态无限增长。
+- 每个 symbol **各自**记忆，互不影响。
+- **门控状态不落盘**：「已看过」集合和 `last_evaluation` 都只存在进程内存里（与门控既有行为一致）。
+  因此**重启进程后，旧摘要会触发一次新闻评测**，随后立即回到正常节奏；若需要跨重启的
+  严格「绝不重复」，得把 `TriggerState` 持久化（本版本未做）。
+
+> **为什么必须这样**：旧口径下，回看窗口（出厂 1440 分钟）里只要还有一条相关条目，
+> `news` 触发族就恒为真。实测两小时实盘里 `triggers.interval_s: 900` 被架空成约 60 秒
+> 一次评估（18 次触发里 15 次是 news），`max_evaluations_per_hour: 20` 的全局预算也被
+> news 吃满，把另一个 symbol 的 timer 饿死到 3600 秒以上。改成「只看新条目」之后，
+> 陈旧摘要不再触发，节奏回到 900 秒的 timer。
+
+> **注意**：条目被记住是在**评估尝试**时发生的。若这次评估因为 HTTP 429 降级成
+> `DEGRADED`，该条目仍算「已看过」——但它并没有消失：条目仍在回看窗口里，
+> 下一次评估时照样出现在模型上下文中，只是不再单独触发一次评估。
 
 ---
 
@@ -392,6 +424,8 @@ network:
   rate_limit_per_s: 8.0
   circuit_failure_threshold: 5
   circuit_reset_s: 30.0
+  rate_limit_cooldown_s: 60.0
+  rate_limit_cooldown_max_s: 300.0
   proxy: null
   user_agent: "grokbot/1.0"
 

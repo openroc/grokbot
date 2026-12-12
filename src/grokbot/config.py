@@ -51,6 +51,7 @@ FIELD_TYPES: dict[str, dict[str, Any]] = {
         "exchange_host": str, "data_host": str, "request_timeout_s": float, "max_retries": int,
         "backoff_base_s": float, "backoff_max_s": float, "rate_limit_per_s": float,
         "circuit_failure_threshold": int, "circuit_reset_s": float,
+        "rate_limit_cooldown_s": float, "rate_limit_cooldown_max_s": float,
         "proxy": str, "user_agent": str,
     },
     "MarketDataConfig": {
@@ -150,6 +151,10 @@ class NetworkConfig:
     rate_limit_per_s: float = 8.0
     circuit_failure_threshold: int = 5
     circuit_reset_s: float = 30.0
+    #: Cool-down after an HTTP 429: no request is sent to that host while it
+    #: lasts.  Consecutive 429s double the cool-down, up to the maximum.
+    rate_limit_cooldown_s: float = 60.0
+    rate_limit_cooldown_max_s: float = 300.0
     proxy: str | None = None
     user_agent: str = "grokbot/0.1"
 
@@ -429,6 +434,12 @@ class Settings:
             raise ConfigError("network.request_timeout_s must be > 0")
         if self.network.circuit_failure_threshold <= 0:
             raise ConfigError("network.circuit_failure_threshold must be > 0")
+        if self.network.rate_limit_cooldown_s <= 0:
+            raise ConfigError("network.rate_limit_cooldown_s must be > 0")
+        if self.network.rate_limit_cooldown_max_s < self.network.rate_limit_cooldown_s:
+            raise ConfigError(
+                "network.rate_limit_cooldown_max_s must be >= network.rate_limit_cooldown_s"
+            )
         if self.market_data.poll_interval_s <= 0:
             raise ConfigError("market_data.poll_interval_s must be > 0")
         if self.market_data.max_staleness_s <= self.market_data.poll_interval_s:

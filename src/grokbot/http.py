@@ -3,7 +3,8 @@
 Wraps :class:`requests.Session` with the guarantees the trading system needs:
 
 * token-bucket rate limiting,
-* exponential backoff with jitter on 429/5xx and network errors,
+* exponential backoff with jitter on 5xx and network errors,
+* a per-host cool-down that honours HTTP 429 instead of retrying through it,
 * a circuit breaker that stops hammering a failing endpoint,
 * request/response logging and error mapping onto the grokbot exception tree.
 """
@@ -23,7 +24,12 @@ from .logging_setup import get_logger
 
 logger = get_logger("http")
 
-RETRYABLE_STATUS = {408, 425, 429, 500, 502, 503, 504}
+RETRYABLE_STATUS = {408, 425, 500, 502, 503, 504}
+
+#: HTTP 429 is **not** part of the generic retry policy: retrying it after a
+#: fraction of a second only makes the limiter angrier.  It gets its own
+#: handling - a per-host cool-down during which no request is sent at all.
+RATE_LIMIT_STATUS = 429
 
 #: Substrings that mark a path segment as credential-like.
 _CREDENTIAL_HINTS = (
@@ -190,6 +196,8 @@ class ResilientSession:
         rate_limit_per_s: float = 8.0,
         circuit_failure_threshold: int = 5,
         circuit_reset_s: float = 30.0,
+        rate_limit_cooldown_s: float = 60.0,
+        rate_limit_cooldown_max_s: float = 300.0,
         proxy: str | None = None,
         user_agent: str = "grokbot/1.0",
         default_accept: str = "application/json",
@@ -203,9 +211,16 @@ class ResilientSession:
         self.limiter = RateLimiter(rate_limit_per_s)
         self.circuit_failure_threshold = circuit_failure_threshold
         self.circuit_reset_s = circuit_reset_s
+        self.rate_limit_cooldown_s = rate_limit_cooldown_s
+        self.rate_limit_cooldown_max_s = rate_limit_cooldown_max_s
         self._breakers: dict[str, CircuitBreaker] = {}
         self._breaker_lock = threading.Lock()
         self._last_breaker: CircuitBreaker | None = None
+        #: Per-host cool-down after an HTTP 429 (netloc -> monotonic deadline).
+        self._rate_limit_until: dict[str, float] = {}
+        #: How often a host answered with HTTP 429 in a row.
+        self._rate_limit_streak: dict[str, int] = {}
+        self._rate_limit_lock = threading.Lock()
         self.proxy = proxy
         self.user_agent = user_agent
         self._sleep = sleep
@@ -245,7 +260,18 @@ class ResilientSession:
         breaker.allow()
         effective_timeout = self.timeout_s if timeout is None else timeout
         safe_url = redact_url(url)
+        host = self._host_key(url)
         last_error: Exception | None = None
+
+        # A host that answered with HTTP 429 asked us to slow down.  While the
+        # cool-down lasts, no request is sent at all: the fastest way to help
+        # a rate limiter is to stop talking to it.
+        cooling = self._cooldown_remaining(host)
+        if cooling > 0:
+            self.stats["failures"] += 1
+            raise RateLimitError(
+                f"rate limited by {safe_url} (HTTP 429): cooling down for {cooling:.0f}s"
+            )
 
         for attempt in range(self.max_retries + 1):
             self.limiter.acquire()
@@ -287,7 +313,21 @@ class ResilientSession:
                 self.stats["requests"] += 1
                 if raw.status_code < 400:
                     breaker.record_success()
+                    self._clear_rate_limit(host)
                     return response
+                if raw.status_code == RATE_LIMIT_STATUS:
+                    # Fail fast, cool the host down, and do not retry: a 429 in
+                    # the middle of a decision only wastes the model's budget.
+                    cooldown = self._note_rate_limit(host, raw.headers.get("Retry-After"))
+                    breaker.record_failure()
+                    self.stats["failures"] += 1
+                    logger.warning(
+                        "HTTP 429 from %s %s - cooling down for %.0fs (no immediate retry)",
+                        method, safe_url, cooldown,
+                    )
+                    raise RateLimitError(
+                        f"rate limited by {safe_url} (HTTP 429); cooling down for {cooldown:.0f}s"
+                    )
                 if raw.status_code in RETRYABLE_STATUS and attempt < self.max_retries:
                     self.stats["retries"] += 1
                     delay = self._backoff(attempt, raw.headers.get("Retry-After"))
@@ -298,11 +338,6 @@ class ResilientSession:
                     self._sleep(delay)
                     continue
                 # Non-retryable or retries exhausted -> decide how to surface it.
-                if raw.status_code == 429:
-                    breaker.record_failure()
-                    raise RateLimitError(
-                        f"rate limited by {safe_url} (HTTP 429) after {attempt + 1} attempt(s)"
-                    )
                 if raw.status_code >= 500:
                     breaker.record_failure()
                     raise TransportError(f"server error {raw.status_code} from {safe_url}")
@@ -322,13 +357,49 @@ class ResilientSession:
         raise last_error or TransportError(f"request failed: {method} {safe_url}")
 
     # -- circuit breakers --------------------------------------------------
+    @staticmethod
+    def _host_key(url: str) -> str:
+        """Return the key that identifies the host of ``url``."""
+        return urlsplit(url).netloc.lower() or "__default__"
+
+    def _cooldown_remaining(self, host: str) -> float:
+        """Return the seconds left of the cool-down of ``host`` (0 = none)."""
+        with self._rate_limit_lock:
+            until = self._rate_limit_until.get(host, 0.0)
+        return max(0.0, until - time.monotonic())
+
+    def _note_rate_limit(self, host: str, retry_after: str | None = None) -> float:
+        """Cool ``host`` down after an HTTP 429 and return the cool-down length.
+
+        Consecutive 429s of the same host double the cool-down, so a gateway
+        that keeps refusing is left alone for longer and longer.
+        """
+        with self._rate_limit_lock:
+            streak = self._rate_limit_streak.get(host, 0) + 1
+            self._rate_limit_streak[host] = streak
+            cooldown = self.rate_limit_cooldown_s * (2 ** (streak - 1))
+            if retry_after:
+                try:
+                    cooldown = max(cooldown, float(retry_after))
+                except ValueError:
+                    pass
+            cooldown = min(cooldown, self.rate_limit_cooldown_max_s)
+            self._rate_limit_until[host] = time.monotonic() + cooldown
+            return cooldown
+
+    def _clear_rate_limit(self, host: str) -> None:
+        """Forget the cool-down of ``host`` after a successful response."""
+        with self._rate_limit_lock:
+            self._rate_limit_streak.pop(host, None)
+            self._rate_limit_until.pop(host, None)
+
     def breaker_for(self, url: str) -> CircuitBreaker:
         """Return the circuit breaker that guards ``url``.
 
         Every host (netloc) gets its own breaker so a failing endpoint never
         blocks requests to a different host.
         """
-        host = urlsplit(url).netloc.lower() or "__default__"
+        host = self._host_key(url)
         with self._breaker_lock:
             breaker = self._breakers.get(host)
             if breaker is None:
@@ -389,6 +460,8 @@ def build_session(settings: "Any", *, proxy: str | None = None) -> ResilientSess
         rate_limit_per_s=network.rate_limit_per_s,
         circuit_failure_threshold=network.circuit_failure_threshold,
         circuit_reset_s=network.circuit_reset_s,
+        rate_limit_cooldown_s=network.rate_limit_cooldown_s,
+        rate_limit_cooldown_max_s=network.rate_limit_cooldown_max_s,
         proxy=resolved,
         user_agent=network.user_agent,
     )
@@ -400,6 +473,7 @@ __all__ = [
     "RateLimiter",
     "CircuitBreaker",
     "RETRYABLE_STATUS",
+    "RATE_LIMIT_STATUS",
     "redact_url",
     "build_session",
 ]

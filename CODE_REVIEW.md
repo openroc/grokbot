@@ -14,6 +14,10 @@
 
 共记录 **28 条可复现缺陷**：Critical 3 条、High 10 条、Medium 11 条、Low 4 条。
 
+> 这 28 条是**首轮代码审查**的结论，全部已修复。之后的**两轮复审**又各自新查出缺陷并已修复：
+> **F1–F4**（2026-12-12，见下文「复审发现与修复」）与 **F5–F6**（2026-12-13，两小时实盘暴露的两个 P0，
+> 见文末「第二轮」）。这 6 条不计入上面的 28 条统计。
+
 其中最要紧的是三条内核缺陷，它们直接推翻项目 README 与 `docs/` 承诺的两条核心性质——**fail-closed 风控**与**降级不阻塞主循环**：
 
 1. **执行层把所有订单数量硬编码压到 2 位小数**（`execution/engine.py:212`）。BTC 这类高价币的最小下单量是 `0.001`，被压成 `0.00` 后直接被 `min_order_size` 守卫拒绝——**BTC 完全无法开仓，同样无法平仓**。而 `risk.size_quantum`（默认 `0.001`）本身是配好的、并在 `config.py` 里做了校验，却因为执行层的这一次多余量化而彻底失效。
@@ -352,8 +356,11 @@ $env:PYTHONPATH="$w\src"
 
 - **28 条缺陷已逐条修复**，回归用例分布在 `tests/test_regressions.py`（27 条核心行为）、
   `tests/test_fix_*.py`、`tests/test_simulation.py` 等文件中；当前 `scripts/verify.py`
-  全量通过（461 个用例，退出码 0）。
+  全量通过（**477 个用例**，退出码 0）。
   > 本轮没有重新逐条复现原始复现步骤；该结论来自代码改动本身与上述回归用例。
+> 另有两轮复审各自新发现缺陷并已修复：**F1–F4**（2026-12-12 复审，见下文）
+> 与 **F5–F6**（2026-12-13 两小时实盘暴露的两个 P0，见文末），合计 6 条，
+> 均带独立回归用例。
 - 随后在**真实联网运行**（`grokbot paper`）中又暴露了两个此前未发现的
   **模型字段单位契约缺陷**，同样已修复并加回归用例：
 
@@ -464,7 +471,9 @@ $env:PYTHONPATH="$w\src"
 > 的情况（实测模型确实这么答过）。旧契约的分数（`≤1.0`）按分数换算。两个时代的数值都不会被
 > 放大或缩小 100 倍。
 
-## 本轮实测（CPython 3.11.15）
+## 当轮实测（2026-12-12，CPython 3.11.15）
+
+> 以下是 F1–F4 那一轮的快照数字；**当前**的用例数与仿真哈希见文末「第二轮」的实测小节。
 
 - `pytest -q`：全绿，**461 passed / 0 failed**（上一轮为 453）。
 - `scripts/verify.py`：退出码 0，`tests: 461 passed, 0 failed, 0 errors, 0 skipped`；
@@ -477,3 +486,79 @@ $env:PYTHONPATH="$w\src"
   `feed-theblock.co: HTTP 200, 34187 bytes, 20 item(s)`。
 - `grokbot paper --duration 45`：退出码 0，`decisions=2`、`degraded_decisions=0`、
   `orders_submitted=2`、`risk_blocks=0`、`llm_tokens=27061/2000000`、`intel_feeds=4`。
+
+---
+
+# 复审发现与修复（2026-12-13，第二轮：两小时实盘暴露的两个 P0）
+
+上一轮的 4 条缺陷是在**代码层**读出来的。这一轮的 2 条是在**真实联网跑满两小时**之后才暴露的——
+静态阅读看不出问题，因为两条缺陷都只在这套配置（1440 分钟回看窗口 + 900 秒 timer + 20 次/小时预算）
+同时生效时才显形。
+
+## 触发场景
+
+用户于 2026-12-12 23:56:41 启动 `grokbot paper --duration 7200`（PID 54636，旧代码）。
+到 00:13 的部分快照（约 16.5 分钟）：
+
+| 指标 | 实测值 |
+| --- | --- |
+| 触发次数 | **18**（news **15** + timer **3**） |
+| 相邻触发间隔 | 5, 57, 61, 61, 62, 61, 63, 62, 63, 63, 61, 63, 60, 61, 62, 42, 19 秒 |
+| 决策 / 降级 | 18 / **5** |
+| 下单 | 1（BUY BTCUSDT @48099.34，3% 仓位，conf 0.55） |
+| 模型调用 | 26 次，prompt 149,886 + completion 10,213 = **160,099 tokens** |
+
+两条 P0 都由用户拍板「两项 P0 都改」后修复。
+
+## F5（高）：新闻触发恒为真，900 秒的 timer 被架空成 60 秒
+
+| 项 | 内容 |
+| --- | --- |
+| **根因链** | `app.py::_should_evaluate` 传 `has_news=bool(snapshot.news)` → `intel/news.py::relevant()` 在 1440 分钟回看窗口内**恒非空** → `triggers.py::_family` 的 `event_news` 分支**恒真**。同时 `mark_evaluated` 每次都刷新 `state.last_evaluation`，把 900 秒 timer 一次次重置 |
+| **后果** | `triggers.interval_s: 900` 实际退化成 `min_eval_interval_s: 60`；`max_evaluations_per_hour: 20` 的**全局**预算被 news 触发吃满，从 t=1020 s 起压制到 t≈3600 s，**ETHUSDT 的 timer 被饿死到 3602 秒** |
+| **探针实测** | news 全真 → 2 小时 40 次评测、间隔 60.0 s、timer 仅 4 次；news 全假 → 16 次、间隔 900.0 s |
+| **修复** | 门控层引入「已看过的新闻条目集合」。`should_evaluate` 的入参由布尔 `has_news` 改为 `news_keys: Sequence[str] \| None`；新闻键**优先取条目的 `url`**，无 URL 时回落成 `source\|title`；`mark_evaluated(symbol, news_keys=...)` 在评估后登记本次快照里的全部新闻键；集合里已有的键**不再**触发。触发原因文案改为 `new relevant news item` |
+| **容量上限** | 每个 symbol 最多记 500 条（`triggers.py::MAX_SEEN_NEWS`），超出后按**首次看到的时间**淘汰最旧的条目，长跑不会让状态无限增长 |
+| **回归用例** | `tests/test_fix_news_rate_limit.py::test_the_same_news_item_does_not_trigger_twice`、`::test_a_new_news_item_triggers_an_evaluation`、`::test_news_keys_are_remembered_per_symbol`、`::test_the_seen_news_state_stays_bounded`、`::test_stale_news_no_longer_starves_the_timer`、`::test_app_builds_news_keys_from_the_snapshot`；`tests/test_triggers.py::test_news_triggers_an_evaluation`（改写为按 `news_keys`）、`::test_an_already_seen_news_item_does_not_trigger_again` |
+
+**两个必须写清楚的语义边界**：
+
+1. **条目在「评估尝试」时被记住**，不是「模型真的读到才记住」。若这次评估因 HTTP 429 降级成
+   `DEGRADED`，该条目仍算「已看过」；但条目并没有消失——它仍在回看窗口里，下一次评估照样进模型上下文，
+   只是不再单独唤醒一次评估。
+2. **门控状态不落盘**。「已看过」集合与 `last_evaluation` 都只在进程内存里（与门控既有行为一致）。
+   重启进程后旧摘要会触发**一次**新闻评测，随后立即回到正常节奏。要做到跨重启的严格「绝不重复」，
+   需要把 `TriggerState` 持久化——**本版本未做**。
+
+## F6（高）：429 被当成通用可重试状态，一次限流放大成四个请求
+
+| 项 | 内容 |
+| --- | --- |
+| **根因** | `http.py::RETRYABLE_STATUS` 里含 429，配合 `network.max_retries: 3`（最多 4 个请求）与 `backoff_base_s: 0.5` → 实盘间隔 0.27~1.99 s |
+| **后果** | 实盘日志前 5 次决策**全部** `degraded`、`risk_blocks=0`（模型压根没给出可用结论）；单线程交易循环被退避占住；CoinDesk 按出口 IP 限流时每分钟打一次 |
+| **修复** | 429 **移出** `RETRYABLE_STATUS`（可重试集合变为 `408, 425, 500, 502, 503, 504`）：收到 429 **立即失败**，抛 `RateLimitError`，**不重试**；同时给该 **host** 挂冷却：冷却期内该主机的请求**在本地被拒、不发网络请求** |
+| **冷却参数** | 新增 `network.rate_limit_cooldown_s`（默认 60.0）与 `network.rate_limit_cooldown_max_s`（默认 300.0）。**连续 429 时冷却翻倍**，至上限封顶；**一次成功响应即清零**；`Retry-After` 优先（同样受上限约束） |
+| **为什么不做退避重试** | 429 的含义是「你已经太频繁了」，两秒内再打三次只会让限流更严重；而且退避是阻塞的，会卡住单线程的交易循环 |
+| **熔断器不变** | 429 本身**计入**该 host 的熔断失败次数，熔断阈值行为不变；冷却期内被**本地拒绝**的请求只累加会话的失败计数（`stats["failures"]`），**不再重复计入熔断器**——它并没有打到网络上 |
+| **新闻会话同享冷却** | `build_news_session()` 用同一套冷却参数 → CoinDesk 429 时不再每分钟打一次 |
+| **回归用例** | `tests/test_fix_news_rate_limit.py::test_429_is_not_part_of_the_generic_retry_policy`、`::test_a_429_is_not_retried`、`::test_a_cooled_down_host_is_not_contacted_again`、`::test_the_cool_down_only_affects_the_cooling_host`、`::test_a_success_clears_the_cool_down`、`::test_consecutive_429s_double_the_cool_down`、`::test_the_cool_down_expires`、`::test_retry_after_is_respected`、`::test_the_cool_down_comes_from_the_configuration` |
+
+## 本轮实测（CPython 3.11.15）
+
+- `pytest -q`：全绿，**477 passed / 0 failed**（上一轮为 461，新增 16 条）。
+- `scripts/verify.py`：退出码 0，`tests: 477 passed, 0 failed, 0 errors, 0 skipped`；
+  仿真输出 SHA-256 前缀 `0c6df5c0cbb9f7b8`（与上一轮**一致** —— F5 的触发门控与 F6 的 429 分支
+  **都不进入仿真路径**，仿真的合成数据不经过这两处）。
+- `grokbot doctor`：退出码 **0**，`ok: true`。CoinDesk 那一项仍是 429，但**行为已经变了**：
+  `feed-coindesk.com: RateLimitError: rate limited by https://www.coindesk.com/arc/outboundfeeds/rss/
+  (HTTP 429); cooling down for 60s`，日志里对应
+  `HTTP 429 from GET ... - cooling down for 60s (no immediate retry)`——**不再重试**。
+  其余三项正常：`feed-cointelegraph.com: HTTP 200, 52705 bytes, 30 item(s)`、
+  `feed-decrypt.co: HTTP 200, 42034 bytes, 37 item(s)`、
+  `feed-theblock.co: HTTP 200, 34194 bytes, 20 item(s)`。
+- `grokbot paper --duration 45`：退出码 **0**，`decisions=2`、`degraded_decisions=0`、
+  `orders_submitted=0`、`risk_blocks=0`、`llm_tokens=23704/2000000`、`intel_feeds=4`。
+  触发原因两条都是 `first evaluation (timer)`——**没有出现 news 触发**（新闻摘要此时仍是旧条目，
+  按新语义不再唤醒模型）。CoinDesk 429 同样只打了**一次**请求。
+  > 该冒烟在**独立的临时工作目录**里跑（`data/`、`logs/` 都在临时目录下），避免与用户当时
+  > 仍在运行的那轮 7200 秒 paper 争用同一个 `data/audit.sqlite` 与 `logs/grokbot.log`。

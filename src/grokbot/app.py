@@ -178,7 +178,8 @@ def build_news_session(settings: Settings) -> ResilientSession:
     minutes.  ``intel.proxy`` decides the route; it is separate from the model
     route on purpose: a news site blocked on the direct route may still be
     reachable through a proxy, while the model gateway usually must not go
-    through one.
+    through one.  A feed that answers with HTTP 429 is put on a cool-down
+    instead of being retried, so a rate-limited site is left alone.
     """
     network = settings.network
     raw = settings.intel.proxy if settings.intel.proxy else network.proxy
@@ -188,6 +189,8 @@ def build_news_session(settings: Settings) -> ResilientSession:
         rate_limit_per_s=network.rate_limit_per_s,
         circuit_failure_threshold=network.circuit_failure_threshold,
         circuit_reset_s=network.circuit_reset_s,
+        rate_limit_cooldown_s=network.rate_limit_cooldown_s,
+        rate_limit_cooldown_max_s=network.rate_limit_cooldown_max_s,
         proxy=resolve_proxy(raw),
         user_agent=network.user_agent,
         default_accept=NEWS_ACCEPT,
@@ -444,6 +447,27 @@ class TradingApp:
             for item in relevant[: self.settings.intel.max_items]
         ]
 
+    @staticmethod
+    def _news_keys(snapshot: MarketSnapshot) -> list[str]:
+        """Return the identifiers of the news items carried by ``snapshot``.
+
+        The article URL identifies an item when the feed provides one; the
+        source and the title are the fallback.  The keys are what lets the
+        trigger gate tell a **new** article apart from one that is merely
+        still inside the lookback window.
+        """
+        keys: list[str] = []
+        for item in snapshot.news or []:
+            url = str(item.get("url") or "").strip()
+            if url:
+                keys.append(url)
+                continue
+            title = str(item.get("title") or "").strip()
+            source = str(item.get("source") or "").strip()
+            if title or source:
+                keys.append(f"{source}|{title}")
+        return keys
+
     def _sentiment_for(self, symbol: str) -> dict[str, Any]:
         """Return the sentiment summary of ``symbol``."""
         items = self._refresh_news()
@@ -651,7 +675,7 @@ class TradingApp:
             symbol,
             price=price,
             atr=atr,
-            has_news=bool(snapshot.news),
+            news_keys=self._news_keys(snapshot),
             pnl_pct=pnl_pct,
         )
         self.gate.note_price(symbol, price)
@@ -662,7 +686,10 @@ class TradingApp:
 
     def _decide(self, symbol: str, snapshot: MarketSnapshot) -> DecisionOutcome:
         """Run one decision cycle for ``symbol``."""
-        self.gate.mark_evaluated(symbol)
+        # The news the model is about to see is marked as seen here, so the
+        # same article does not trigger the news family again while it stays
+        # inside the lookback window.
+        self.gate.mark_evaluated(symbol, news_keys=self._news_keys(snapshot))
         if self.decision_engine is None:
             outcome = DecisionOutcome(
                 symbol=symbol,

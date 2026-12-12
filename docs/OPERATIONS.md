@@ -72,6 +72,34 @@ grokbot doctor
 `paper` + `decide` 容易把配额打满，这时某个源会掉出这一轮的新闻。
 需要冗余时可以往 `intel.feeds` 里多配几个源。
 
+**HTTP 429 不重试，而是让主机冷却**：收到 429 时该次请求**立即失败**
+（`RateLimitError`），随后该主机进入冷却：
+
+| 参数 | 默认 | 作用 |
+| --- | --- | --- |
+| `network.rate_limit_cooldown_s` | `60.0` | 收到 429 后该主机冷却多久 |
+| `network.rate_limit_cooldown_max_s` | `300.0` | 连续 429 时冷却的上限（每次翻倍） |
+
+- 冷却期内该主机的请求**在本地就被拒**，一个网络请求都不发（日志里是
+  `... is cooling down ...`），因此不会对刚刚要求你慢下来的端点继续加压。
+- 连续 429 会把冷却时间翻倍（60 s → 120 s → 240 s …，封顶 300 s），
+  一次成功响应清零。
+- 冷却时长优先采用响应头 `Retry-After`（同样受上限约束）。
+- 429 本身计入熔断器的失败次数，熔断阈值行为不变；冷却期内被**本地拒绝**的请求只累加
+  会话的失败计数，不重复计入熔断器（它并没有真的打到网络上）。
+
+> **为什么 429 不走通用重试**：通用重试策略（`network.max_retries` 默认 3，
+> `backoff_base_s` 0.5）实测会在 2 秒内连打 4 次——对一个刚刚回你 429 的端点，
+> 这只会让限流更严重。现在 429 是「失败即停 + 冷却」。
+
+**新闻触发只看新条目**：`triggers.event_news` 只在**上次评估之后新出现**的条目
+出现时触发（键 = 条目 URL，退回 `source|title`）。一条新闻只是还留在
+`intel.lookback_minutes` 回看窗口里**不会**再次唤醒模型——旧口径下这会让
+`news` 触发族恒为真，把 `triggers.interval_s`（900 s）架空成约 60 s 一次评估，
+并把 `max_evaluations_per_hour` 的预算吃满。日志里触发原因为
+`new relevant news item (news)` 就是新条目触发的；`periodic interval elapsed (timer)`
+是定时触发。
+
 所有检查项 `ok` 才继续。任一失败都会让整体 `ok: false`。
 
 ---
@@ -290,7 +318,24 @@ grokbot kill-switch toggle
 
 检查：出口网络、代理（`network.proxy`）、地区限制、时间同步。
 
-### 7.5 进程异常退出
+### 7.5 HTTP 429（被限流）
+
+日志出现 `HTTP 429 from ...` 或 `... is cooling down ...` 时，说明对应主机正在限流：
+
+- **429 不会被重试**：一次 429 就是一次失败（`RateLimitError`），随后来的是
+  `network.rate_limit_cooldown_s`（默认 60 秒）的**主机冷却**——冷却期内该主机的请求
+  在本地就被拒，**一个网络请求都不发**。连续 429 会把冷却翻倍，上限
+  `network.rate_limit_cooldown_max_s`（默认 300 秒），一次成功响应清零。
+- **排查**：日志里 `HTTP 429 from POST http://<网关>` 指向模型网关，
+  `feed fetch failed for source=<host>` 指向新闻源。模型网关限流先确认是不是
+  本机多个进程（`doctor` / `paper` / `decide` 同时在跑）在抢同一份配额；
+  新闻源限流是按出口 IP 的（实测 CoinDesk 对本机代理出口持续 429），
+  靠 `intel.feeds` 里的冗余源兜底。
+- **缓解**：降低 `triggers.max_evaluations_per_hour`（少问几次）、
+  调大 `network.rate_limit_cooldown_s`（更久不打扰它）、或换一条出口路由。
+- 冷却期内决策会降级成 `DEGRADED`（不出单），冷却结束并成功一次后自动恢复。
+
+### 7.6 进程异常退出
 
 主循环对单轮异常是**容错**的：捕获异常 → 记 `trading_cycle` 错误 → 继续下一轮。
 真正会终止进程的是 `KeyboardInterrupt`（Ctrl+C）。

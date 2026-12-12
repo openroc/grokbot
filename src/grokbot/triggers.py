@@ -10,7 +10,8 @@ Trigger families
 ``price``      the price moved more than ``event_price_move_pct`` relative to
                the price of roughly ``triggers.price_lookback_s`` ago,
 ``volatility`` the ATR spiked beyond ``event_atr_spike`` times its average,
-``news``       a relevant news item arrived,
+``news``       a **new** relevant news item arrived - one the model has not
+               seen during an earlier evaluation,
 ``pnl``        an open position moved by ``position_pnl_threshold_pct``.
 
 Throttles
@@ -25,7 +26,7 @@ from __future__ import annotations
 import time
 from collections import deque
 from dataclasses import dataclass, field
-from typing import Any, Callable
+from typing import Any, Callable, Iterable, Sequence
 
 from .config import TriggerConfig
 from .logging_setup import get_logger
@@ -37,6 +38,10 @@ PRICE_HISTORY_S = 300.0
 
 #: How far back the price-move baseline is taken from (seconds).
 PRICE_LOOKBACK_S = 60.0
+
+#: How many news keys are remembered per symbol.  The oldest ones are dropped
+#: first, so a long-running session cannot grow the state without bounds.
+MAX_SEEN_NEWS = 500
 
 
 @dataclass
@@ -51,6 +56,11 @@ class TriggerState:
     suppressed: int = 0
     #: Timestamped ``(monotonic, price)`` samples, newest last.
     price_history: deque[tuple[float, float]] = field(default_factory=deque, repr=False)
+    #: The news keys the model has already seen, mapped to the moment they were
+    #: evaluated.  A news item that is merely still inside the lookback window
+    #: must not wake the model up again, so only keys that are missing here
+    #: count as *new*.
+    seen_news: dict[str, float] = field(default_factory=dict, repr=False)
 
 
 @dataclass
@@ -94,15 +104,23 @@ class TriggerGate:
         *,
         price: float | None = None,
         atr: float | None = None,
-        has_news: bool = False,
+        news_keys: Sequence[str] | None = None,
         pnl_pct: float = 0.0,
     ) -> TriggerVerdict:
-        """Return whether an evaluation should happen for ``symbol`` now."""
+        """Return whether an evaluation should happen for ``symbol`` now.
+
+        ``news_keys`` are the identifiers of the news items that are currently
+        relevant for ``symbol``.  Only an item the model has **not** seen
+        during an earlier evaluation counts as new: an item that merely stays
+        inside the lookback window must never wake the model up again, or the
+        news family would fire on every poll and starve the timer.
+        """
         if not self.config.enabled:
             return TriggerVerdict(False, "triggers disabled")
 
         state = self.state(symbol)
         now = self._clock()
+        fresh_news = self._has_fresh_news(state, news_keys or ())
 
         # -- throttle: hourly budget ---------------------------------------
         cutoff = now - 3600.0
@@ -121,21 +139,27 @@ class TriggerGate:
             )
 
         # -- trigger families ------------------------------------------------
-        family, reason = self._family(symbol, state, now, price, atr, has_news, pnl_pct)
+        family, reason = self._family(symbol, state, now, price, atr, fresh_news, pnl_pct)
         if family is None:
             self._suppress(state, "no trigger")
             return TriggerVerdict(False, "no trigger fired")
 
         return TriggerVerdict(True, reason, family)
 
-    def mark_evaluated(self, symbol: str) -> None:
-        """Record that an evaluation happened for ``symbol``."""
+    def mark_evaluated(self, symbol: str, news_keys: Sequence[str] | None = None) -> None:
+        """Record that an evaluation happened for ``symbol``.
+
+        ``news_keys`` are the news items the model has just seen.  They are
+        remembered so that the same article does not trigger the news family
+        again while it stays inside the lookback window.
+        """
         state = self.state(symbol)
         now = self._clock()
         state.last_evaluation = now
         state.evaluations += 1
         self._evaluations.append(now)
         self.total_evaluations += 1
+        self._remember_news(state, news_keys or (), now)
 
     def note_price(self, symbol: str, price: float | None) -> None:
         """Append the latest price of ``symbol`` to its price history.
@@ -165,6 +189,7 @@ class TriggerGate:
                     "evaluations": state.evaluations,
                     "suppressed": state.suppressed,
                     "last_price": state.last_price,
+                    "news_seen": len(state.seen_news),
                 }
                 for symbol, state in self._states.items()
             },
@@ -192,6 +217,23 @@ class TriggerGate:
             baseline = history[0][1]
         return baseline
 
+    def _has_fresh_news(self, state: TriggerState, news_keys: Iterable[str]) -> bool:
+        """Return ``True`` when a relevant news item was not evaluated yet."""
+        return any(key and key not in state.seen_news for key in news_keys)
+
+    def _remember_news(
+        self, state: TriggerState, news_keys: Iterable[str], now: float
+    ) -> None:
+        """Remember the news items the model has just seen."""
+        for key in news_keys:
+            if key:
+                state.seen_news[key] = now
+        overflow = len(state.seen_news) - MAX_SEEN_NEWS
+        if overflow <= 0:
+            return
+        for key in sorted(state.seen_news, key=state.seen_news.get)[:overflow]:
+            state.seen_news.pop(key, None)
+
     def _family(
         self,
         symbol: str,
@@ -199,7 +241,7 @@ class TriggerGate:
         now: float,
         price: float | None,
         atr: float | None,
-        has_news: bool,
+        fresh_news: bool,
         pnl_pct: float,
     ) -> tuple[str | None, str]:
         """Return the trigger family that fired (and why)."""
@@ -228,9 +270,11 @@ class TriggerGate:
             else:
                 state.average_atr = average * 0.9 + atr * 0.1
 
-        # News.
-        if has_news and self.config.event_news:
-            return "news", "relevant news item arrived"
+        # News: only an item that the model has not seen yet counts.  A stale
+        # item that is still inside the lookback window must not wake the
+        # model up again.
+        if fresh_news and self.config.event_news:
+            return "news", "new relevant news item"
 
         # Position P&L.
         if abs(pnl_pct) >= self.config.position_pnl_threshold_pct:

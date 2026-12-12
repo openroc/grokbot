@@ -21,6 +21,10 @@ network:
   rate_limit_per_s: 8.0
   circuit_failure_threshold: 5
   circuit_reset_s: 30.0
+  # An HTTP 429 is not retried: the host is put on a cool-down during which no
+  # request is sent at all.  Consecutive 429s double the cool-down.
+  rate_limit_cooldown_s: 60.0
+  rate_limit_cooldown_max_s: 300.0
   proxy: null               # e.g. "http://127.0.0.1:7890"
   user_agent: "grokbot/1.0"
 
@@ -107,7 +111,7 @@ triggers:
   interval_s: 900.0             # periodic evaluation
   event_price_move_pct: 0.03    # price moved more than 3%
   event_atr_spike: 2.5          # ATR spike factor
-  event_news: true              # relevant news arrived
+  event_news: true              # a *new* relevant news item (not one that is still inside the lookback window)
   position_pnl_threshold_pct: 0.02
   min_eval_interval_s: 60.0     # debounce
   max_evaluations_per_hour: 20  # rate limit

@@ -62,7 +62,7 @@ pip install -e ".[dev]"
 
 ```bash
 grokbot --help
-python -m pytest -q        # 461 个用例
+python -m pytest -q        # 477 个用例
 ```
 
 ---
@@ -319,9 +319,14 @@ pip install -r requirements.txt -i https://pypi.tuna.tsinghua.edu.cn/simple
 
 ### 429 / 连接超时
 
-xAI 和 Binance 都有速率限制。`http.py` 已经内置令牌桶限速、指数退避和熔断器。
+xAI 和 Binance 都有速率限制。`http.py` 已经内置令牌桶限速、指数退避和熔断器；
+**HTTP 429 走的是另一条路**：它不会被重试（对一个刚要求你慢下来的端点连打几次
+只会更糟），而是立刻失败并给该主机挂上冷却——`network.rate_limit_cooldown_s`
+（默认 60 秒）内该主机的请求在本地就被拒，一个网络请求都不发；连续 429 会把冷却
+翻倍，上限 `network.rate_limit_cooldown_max_s`（默认 300 秒），一次成功响应清零。
+
 仍然频繁被限流就调低 `triggers.max_evaluations_per_hour` 和
-`network.rate_limit_per_s`。
+`network.rate_limit_per_s`，或调大 `network.rate_limit_cooldown_s`。
 
 ---
 

@@ -134,7 +134,7 @@ K 线不足时对应指标缺失（值为 `None`），**不会抛异常**。
 
 ### 3.6 触发门控 `triggers.py`
 
-`TriggerGate.should_evaluate(symbol, price, atr, has_news, pnl_pct)` 返回
+`TriggerGate.should_evaluate(symbol, price, atr, news_keys, pnl_pct)` 返回
 `TriggerVerdict(triggered, reason, family)`。
 
 判定顺序：
@@ -142,6 +142,10 @@ K 线不足时对应指标缺失（值为 `None`），**不会抛异常**。
 1. **每小时预算**：`max_evaluations_per_hour` 用尽 → 不触发（理由 `hourly_budget`）。
 2. **去抖**：`min_eval_interval_s` 内不重复触发（理由 `debounce`）。
 3. **触发族**：定时 / 价格异动 / ATR 尖峰 / 新闻 / 持仓 P&L，任一命中即触发。
+
+新闻族只看**新条目**：`news_keys` 是当前快照里相关条目的标识（条目 URL，退回
+`source|title`），门控按 symbol 记住「已经评估过」的键（每个 symbol 最多 500 条）。
+一条新闻只是还留在回看窗口里并不再触发——否则旧摘要会恒真，把定时触发架空成约 60 秒一次。
 
 模型很贵也很慢，不该每个 tick 都叫它。
 

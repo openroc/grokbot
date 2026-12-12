@@ -9,7 +9,7 @@
 
 | 已验证 | 未验证 |
 | --- | --- |
-| 461 个单元测试全部通过 | **与 `api.x.ai` 官方端点的真实连通性**（当前走 OpenAI 兼容网关） |
+| 477 个单元测试全部通过 | **与 `api.x.ai` 官方端点的真实连通性**（当前走 OpenAI 兼容网关） |
 | 4 个合成场景仿真可复现 | **真实交易所的成交、撤单、部分成交行为** |
 | 相同种子产生逐字节一致的输出 | **`live` 端到端真实下单**（`paper` 已跑通，未真实下单） |
 | 外部依赖路径由假 transport / 假 session 覆盖 | 真实 API key 下的模型输出质量 |
@@ -33,10 +33,10 @@
 python -m pytest -q
 ```
 
-当前 **461 个用例**全部通过（约 8 秒）。
+当前 **477 个用例**全部通过（约 8 秒）。
 
 ```
-461 passed
+477 passed
 ```
 
 > **不装包也能跑**：`pyproject.toml` 里 `pythonpath = ["src"]`，pytest 会自己把
@@ -99,6 +99,7 @@ python -m pytest --cov=grokbot --cov-report=term-missing
 | `tests/test_fix_position_percent.py` | 仓位字段的百分比契约（`3` = 3%）、旧字段名兼容、旧审计行回放保值 |
 | `tests/test_fix_confidence_percent.py` | 置信度的百分比容忍（`45` → `0.45`）、越界拒绝、审计回放保值 |
 | `tests/test_fix_min_order_notional.py` | 名义金额口径的下限（配置值与交易所值取更严者）、减仓/平仓豁免本地开仓下限、交易所下限对减仓仍然生效 |
+| `tests/test_fix_news_rate_limit.py` | 新闻触发只看新条目（旧条目不再重复触发、陈旧摘要不再饿死 timer、已看条目上限 500、新闻键构造）、HTTP 429 不重试且按主机冷却（冷却期不发请求、只影响该主机、成功清零、连续 429 翻倍、`Retry-After` 生效、冷却参数来自配置） |
 
 ### 关键测试点
 
@@ -269,6 +270,10 @@ pytest 会自动发现 `tests/test_*.py`。
 - 执行引擎的 7 步安全链、重试与幂等
 - 模型的四类降级路径、Schema 校验、只读工具约束
 - 触发门控的五类触发、去抖、限流
+- **新闻触发只看新条目**：同一条目不二次触发、新条目触发、按 symbol 分别记忆、
+  已看集合上限 500、陈旧摘要下 timer 不被饿死
+- **HTTP 429 冷却**：429 不进通用重试、只发一个请求、冷却期本地拒发、
+  冷却只影响该 host、成功清零、连续 429 翻倍、冷却过期、`Retry-After` 生效
 - 审计库读写、告警渲染与 dry-run、kill switch
 - 合成行情、回测指标、决策回放
 - CLI 各子命令与退出码
@@ -298,7 +303,7 @@ python scripts/verify.py
 
 | 解释器 | 结果 |
 | --- | --- |
-| CPython 3.11.15（本轮实测） | **461 passed**，`scripts/verify.py` 退出码 `0`，仿真输出 SHA-256 前缀 `0c6df5c0cbb9f7b8` |
+| CPython 3.11.15（本轮实测） | **477 passed**，`scripts/verify.py` 退出码 `0`，仿真输出 SHA-256 前缀 `0c6df5c0cbb9f7b8` |
 | CPython 3.12.13（上一轮基线，未在本轮重跑） | **363 passed**，`scripts/verify.py` 退出码 `0`，仿真输出 SHA-256 前缀 `03a00ce0fca54d71` |
 
 两个版本的 `metrics` 与 `risk_blocks` 数值完全一致（见第 3 节的说明）。

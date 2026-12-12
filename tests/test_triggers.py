@@ -55,9 +55,19 @@ def test_news_triggers_an_evaluation():
     gate.mark_evaluated("BTCUSDT")
     gate.note_price("BTCUSDT", 100.0)
     gate.clock_state["t"] += 11  # type: ignore[attr-defined]
-    verdict = gate.should_evaluate("BTCUSDT", price=100.0, has_news=True)
+    verdict = gate.should_evaluate("BTCUSDT", price=100.0, news_keys=["https://news.test/a"])
     assert verdict.triggered
     assert verdict.family == "news"
+
+
+def test_an_already_seen_news_item_does_not_trigger_again():
+    gate = make_gate()
+    gate.should_evaluate("BTCUSDT", price=100.0)
+    gate.mark_evaluated("BTCUSDT", news_keys=["https://news.test/a"])
+    gate.note_price("BTCUSDT", 100.0)
+    gate.clock_state["t"] += 11  # type: ignore[attr-defined]
+    verdict = gate.should_evaluate("BTCUSDT", price=100.0, news_keys=["https://news.test/a"])
+    assert not verdict.triggered
 
 
 def test_hourly_budget_is_enforced():

@@ -350,7 +350,7 @@ Signal(action=..., token_id=symbol, price=..., confidence=...,
 
 ## 9. 触发门控：模型不是每个 tick 都被调用
 
-`triggers.py::TriggerGate.should_evaluate(symbol, price, atr, has_news, pnl_pct)`：
+`triggers.py::TriggerGate.should_evaluate(symbol, price, atr, news_keys, pnl_pct)`：
 
 | 顺序 | 检查 | 配置 | 理由 |
 | --- | --- | --- | --- |
@@ -359,11 +359,17 @@ Signal(action=..., token_id=symbol, price=..., confidence=...,
 | 3 | 定时 | `triggers.interval_s`（900） | 兜底心跳 |
 | 4 | 价格异动 | `triggers.event_price_move_pct`（0.03） | 行情变了才值得想 |
 | 5 | ATR 尖峰 | `triggers.event_atr_spike`（2.5） | 波动放大 |
-| 6 | 新鲜新闻 | `triggers.event_news` | 事件驱动 |
+| 6 | 新鲜新闻 | `triggers.event_news` | 事件驱动；**仅未评估过的新条目**（键 = 条目 URL，回落 `source|title`）才算 |
 | 7 | 持仓 P&L | `triggers.position_pnl_threshold_pct`（0.02） | 持仓需要被管理 |
 
 返回 `TriggerVerdict(triggered, reason, family)`，`reason` 说明为什么触发或为什么不触发，
 会写进日志便于统计模型的实际使用效率。
+
+**第 6 项的口径**：门控记住「每个 symbol 已经评估过的新闻键」，只有**没见过的键**才算
+新鲜条目。条目只是还留在 `intel.lookback_minutes` 窗口里是不够的——那样 `news` 触发族
+会恒为真，把 `triggers.interval_s` 架空成约 60 秒一次评估，并把
+`max_evaluations_per_hour` 的预算吃满。评估结束后（`TriggerGate.mark_evaluated(symbol,
+news_keys=...)`）该 symbol 快照里的新闻键被记入「已看过」集合，每个 symbol 最多记 500 条。
 
 ---
 

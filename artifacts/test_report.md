@@ -1,6 +1,6 @@
 # grokbot verification report
 
-- Generated: `2026-12-12T15:52:29+00:00`
+- Generated: `2026-12-12T16:21:52+00:00`
 - Python: `3.11.15`
 - Platform: `Windows 10 (AMD64)`
 - Command: `python scripts/verify.py`
@@ -10,12 +10,12 @@
 | metric | value |
 | --- | --- |
 | exit code | 0 |
-| tests collected | 461 |
-| passed | 461 |
+| tests collected | 477 |
+| passed | 477 |
 | failed | 0 |
 | errors | 0 |
 | skipped | 0 |
-| duration | 7.474 s |
+| duration | 7.542 s |
 
 ### Test files
 
@@ -38,6 +38,7 @@
 | `tests/test_fix_llm_http.py` | 36/36 passed | |
 | `tests/test_fix_min_order_notional.py` | 15/15 passed | |
 | `tests/test_fix_monitoring_models.py` | 7/7 passed | |
+| `tests/test_fix_news_rate_limit.py` | 15/15 passed | |
 | `tests/test_fix_position_percent.py` | 15/15 passed | |
 | `tests/test_fix_reducing_orders.py` | 5/5 passed | |
 | `tests/test_guards.py` | 12/12 passed | |
@@ -56,7 +57,7 @@
 | `tests/test_risk.py` | 13/13 passed | |
 | `tests/test_simulation.py` | 11/11 passed | |
 | `tests/test_strategy.py` | 10/10 passed | |
-| `tests/test_triggers.py` | 7/7 passed | |
+| `tests/test_triggers.py` | 8/8 passed | |
 
 No failing tests.
 
