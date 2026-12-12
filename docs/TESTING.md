@@ -151,6 +151,16 @@ grokbot simulate --scenario calm --seed 42 --steps 400
 **相同种子 → 逐字节一致的输出。** 所有随机性（合成行情、延迟模型、成交比例）
 都被种子固定。`scripts/verify.py` 会把同一仿真跑两遍并比对 SHA-256。
 
+> **确定性是「同一解释器版本内」的承诺。** 输出的 SHA-256 会随 Python 版本
+> 变化（3.12 改了 `float` 的 `repr`，同一组数值的 JSON 文本就不同），所以
+> 不同 Python 版本之间的哈希不能直接 diff。跨版本请比对 `metrics` 与
+> `risk_blocks` 的数值，它们是一致的：
+>
+> | 解释器 | 仿真输出 SHA-256 前缀 |
+> | --- | --- |
+> | CPython 3.12.13 | `03a00ce0fca54d71` |
+> | CPython 3.11.15 | `0b5f03cf4e45961c` |
+
 ---
 
 ## 4. 决策回放
@@ -276,8 +286,13 @@ python -m pytest -q
 python scripts/verify.py
 ```
 
-在 Windows 10 / CPython 3.12 上的记录：**337 passed in 6.07s**，
-`scripts/verify.py` 退出码 `0`，同种子仿真的输出 SHA-256 前缀为
-`03a00ce0fca54d71`。
+在 Windows 10 上的记录：
+
+| 解释器 | 结果 |
+| --- | --- |
+| CPython 3.12.13 | **337 passed in 6.07s**，`scripts/verify.py` 退出码 `0`，仿真输出 SHA-256 前缀 `03a00ce0fca54d71` |
+| CPython 3.11.15 | **337 passed in 6.66s**，`scripts/verify.py` 退出码 `0`，仿真输出 SHA-256 前缀 `0b5f03cf4e45961c` |
+
+两个版本的 `metrics` 与 `risk_blocks` 数值完全一致（见第 3 节的说明）。
 `artifacts/test_report.md` 里记录了每次运行的环境、Python 版本、
 仿真指标与确定性校验的 SHA-256 前缀，方便第三方 diff。

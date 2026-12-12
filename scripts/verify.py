@@ -330,6 +330,9 @@ def main(argv: list[str] | None = None) -> int:
             "code path is covered by mocked-transport unit tests.",
             "All simulations above use synthetic market data generated in-process and are "
             "fully reproducible from the recorded seed.",
+            "The simulation SHA-256 is stable within one Python version. It differs "
+            "across versions (CPython 3.12 changed float repr), so compare the metrics "
+            "and risk_blocks numbers across interpreters, not the hash.",
         ],
     }
 

@@ -1,7 +1,7 @@
 # grokbot verification report
 
-- Generated: `2026-12-12T07:19:55+00:00`
-- Python: `3.12.13`
+- Generated: `2026-12-12T09:28:40+00:00`
+- Python: `3.11.15`
 - Platform: `Windows 10 (AMD64)`
 - Command: `python scripts/verify.py`
 
@@ -15,7 +15,7 @@
 | failed | 0 |
 | errors | 0 |
 | skipped | 0 |
-| duration | 6.049 s |
+| duration | 6.102 s |
 
 ### Test files
 
@@ -66,9 +66,10 @@ No failing tests.
 
 ## Determinism check
 
-- Two consecutive runs of the same seeded simulation produced identical output (sha256[:16] = `03a00ce0fca54d71`).
+- Two consecutive runs of the same seeded simulation produced identical output (sha256[:16] = `0b5f03cf4e45961c`).
 
 ## Environment constraints
 
 - This machine has no outbound internet access to api.x.ai / api.binance.com, so live API calls and live paper trading could not be executed here; every live code path is covered by mocked-transport unit tests.
 - All simulations above use synthetic market data generated in-process and are fully reproducible from the recorded seed.
+- The simulation SHA-256 is stable within one Python version. It differs across versions (CPython 3.12 changed float repr), so compare the metrics and risk_blocks numbers across interpreters, not the hash.
