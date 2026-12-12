@@ -245,7 +245,7 @@ def test_unreachable_take_profit_becomes_a_hold():
             "action": "BUY",
             "symbol": "BTCUSDT",
             "confidence": 0.8,
-            "suggested_position_pct": 0.1,
+            "position_percent": 10.0,
             "stop_loss": 39.0,
             "take_profit": 30.0,  # below the ask: unreachable for a buy
             "rationale": "breakout",

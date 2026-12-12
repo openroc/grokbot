@@ -33,7 +33,14 @@ from decimal import Decimal
 from typing import Any, Callable, Mapping
 
 from .alerts import Notifier
-from .audit import AIDecisionLog, AuditStore, OrderRecord, RiskEvaluation, SystemEvent
+from .audit import (
+    AIDecisionLog,
+    AuditStore,
+    OrderRecord,
+    RiskEvaluation,
+    SystemEvent,
+    context_summary,
+)
 from .clients.binance import BinanceClient
 from .config import Settings, resolve_proxy
 from .decision import DecisionEngine, DecisionOutcome, SnapshotBuilder
@@ -63,6 +70,9 @@ logger = get_logger("app")
 #: How often the news digest is refreshed (seconds).
 NEWS_REFRESH_S = 60.0
 
+#: Share of the daily token budget below which the operator is warned.
+BUDGET_WARN_RATIO = 0.2
+
 
 @dataclass
 class AppStatus:
@@ -83,6 +93,38 @@ class AppStatus:
     kill_switch: bool = False
     uptime_s: float = 0.0
     last_error: str = ""
+    #: Configured daily token budget of the decision engine (0 = unlimited).
+    llm_token_budget: int = 0
+    #: Tokens still available before the daily budget is exhausted.
+    llm_tokens_remaining: int = 0
+    #: Whether the news / sentiment feed is enabled *and* has at least one source.
+    intel_enabled: bool = False
+    #: Number of configured news sources (0 = the model sees no news).
+    intel_feeds: int = 0
+
+
+def build_news_aggregator(settings: Settings, session: Any) -> NewsAggregator:
+    """Build the news aggregator described by ``settings.intel``.
+
+    The aggregator is shared by the trading loop and the one-shot CLI
+    commands so that both see exactly the same feeds.
+    """
+    sources = [
+        RssNewsSource(
+            name=f"feed-{index}",
+            url=url,
+            session=session,
+            timeout_s=settings.intel.request_timeout_s,
+            symbols=list(settings.symbols),
+        )
+        for index, url in enumerate(settings.intel.feeds)
+    ]
+    return NewsAggregator(
+        sources,
+        max_items=settings.intel.max_items,
+        lookback_minutes=settings.intel.lookback_minutes,
+        min_relevance=settings.intel.min_relevance,
+    )
 
 
 class TradingApp:
@@ -122,6 +164,7 @@ class TradingApp:
                 max_price_deviation=Decimal(str(settings.risk.max_price_deviation)),
                 duplicate_window_s=settings.execution.duplicate_window_s,
                 max_open_orders=settings.risk.max_open_orders,
+                min_notional=Decimal(str(settings.risk.min_order_notional)),
             )
         )
         self.broker = broker or self._build_broker()
@@ -186,6 +229,9 @@ class TradingApp:
         self._recent_decisions: deque[dict[str, Any]] = deque(maxlen=50)
         #: The (UTC) day the LLM token budget counters belong to.
         self._budget_day = datetime.now(timezone.utc).date()
+        #: Whether the operator was already warned about the token budget.
+        self._budget_warned = False
+        self._budget_exhausted_reported = False
 
     # -- construction -------------------------------------------------------
     def _grok_session(self) -> ResilientSession:
@@ -222,22 +268,7 @@ class TradingApp:
 
     def _build_news(self) -> NewsAggregator:
         """Build the news aggregator from the configured feeds."""
-        sources = [
-            RssNewsSource(
-                name=f"feed-{index}",
-                url=url,
-                session=self.session,
-                timeout_s=self.settings.intel.request_timeout_s,
-                symbols=list(self.settings.symbols),
-            )
-            for index, url in enumerate(self.settings.intel.feeds)
-        ]
-        return NewsAggregator(
-            sources,
-            max_items=self.settings.intel.max_items,
-            lookback_minutes=self.settings.intel.lookback_minutes,
-            min_relevance=self.settings.intel.min_relevance,
-        )
+        return build_news_aggregator(self.settings, self.session)
 
     # -- market data --------------------------------------------------------
     def setup_collector(self, symbols: list[str]) -> MarketDataCollector:
@@ -256,7 +287,12 @@ class TradingApp:
         return self.client.get_books(symbols, depth=self.settings.market_data.book_depth)
 
     def _load_tick_sizes(self, symbols: list[str]) -> None:
-        """Remember the exchange tick size per symbol (best effort)."""
+        """Remember the exchange filters per symbol (best effort).
+
+        The tick size rounds the price, the step size is the quantity grid
+        the risk layer quantises to, and the minimum quantity / notional are
+        the order floors the exchange enforces.
+        """
         for symbol in symbols:
             try:
                 filters = self.client.symbol_filters(symbol)
@@ -266,6 +302,13 @@ class TradingApp:
             tick = filters.get("tick_size") or Decimal(0)
             if tick > 0:
                 self.guards.set_tick_size(symbol, tick)
+            step = filters.get("step_size") or Decimal(0)
+            if step > 0:
+                self.risk.set_step_size(symbol, step)
+            min_qty = filters.get("min_qty") or Decimal(0)
+            min_notional = filters.get("min_notional") or Decimal(0)
+            if min_qty > 0 or min_notional > 0:
+                self.guards.set_min_order(symbol, min_qty, min_notional)
 
     def _candles_for(self, symbol: str) -> list[dict[str, Any]]:
         """Return the recent candles of ``symbol``."""
@@ -694,7 +737,7 @@ class TradingApp:
                     symbol=outcome.symbol,
                     model_name=self.settings.grok.model,
                     prompt_version="v1",
-                    input_summary=json.dumps(snapshot.to_context(), default=str)[:4000],
+                    input_summary=context_summary(snapshot.to_context()),
                     raw_response=json.dumps(decision.to_dict(), default=str) if decision else "",
                     action=decision.action.value if decision else "DEGRADED",
                     latency_s=outcome.latency_s,
@@ -705,6 +748,51 @@ class TradingApp:
             )
         except Exception as exc:  # noqa: BLE001 - auditing must not break the loop
             logger.warning("could not audit decision: %s", exc)
+        self._check_token_budget()
+
+    def _check_token_budget(self) -> None:
+        """Warn when the daily token budget runs low.
+
+        The decision engine degrades as soon as the budget is exhausted, so
+        the operator is warned while there is still time to react (raise the
+        budget or lower the trigger rate).  The warning is sent once.
+        """
+        if self.grok is None:
+            return
+        budget = int(self.settings.grok.daily_token_budget or 0)
+        if budget <= 0:
+            return
+        used = int(self.grok.stats.get("total_tokens", 0))
+        remaining = budget - used
+        if remaining <= 0:
+            if not self._budget_exhausted_reported:
+                self._budget_exhausted_reported = True
+                logger.error(
+                    "the daily token budget is exhausted (%d/%d tokens): "
+                    "further decisions will degrade",
+                    used,
+                    budget,
+                )
+                self._notify(
+                    "budget",
+                    "the daily token budget is exhausted; further decisions will degrade",
+                    severity="critical",
+                    fields={"tokens_used": used, "budget": budget},
+                )
+            return
+        if remaining <= budget * BUDGET_WARN_RATIO and not self._budget_warned:
+            self._budget_warned = True
+            logger.warning(
+                "the daily token budget is running low (%d/%d tokens left)",
+                remaining,
+                budget,
+            )
+            self._notify(
+                "budget",
+                f"the daily token budget is running low ({remaining} of {budget} tokens left)",
+                severity="warning",
+                fields={"tokens_remaining": remaining, "budget": budget},
+            )
 
     def _remember_decision(self, outcome: DecisionOutcome) -> None:
         """Keep the latest proposals so the model can look back at them."""
@@ -716,9 +804,7 @@ class TradingApp:
                 "timestamp": time.time(),
                 "action": decision.action.value if decision else "DEGRADED",
                 "confidence": decision.confidence if decision else 0.0,
-                "suggested_position_pct": (
-                    decision.suggested_position_pct if decision else 0.0
-                ),
+                "position_percent": decision.position_percent if decision else 0.0,
                 "stop_loss": decision.stop_loss if decision else None,
                 "take_profit": decision.take_profit if decision else None,
                 "rationale": (decision.rationale if decision else "")[:400],
@@ -948,6 +1034,8 @@ class TradingApp:
         tokens = 0
         if self.grok is not None:
             tokens = int(self.grok.stats.get("total_tokens", 0))
+        budget = int(self.settings.grok.daily_token_budget or 0)
+        remaining = max(0, budget - tokens) if budget > 0 else 0
         return AppStatus(
             mode=self.settings.mode,
             symbols=list(self.settings.symbols),
@@ -961,6 +1049,10 @@ class TradingApp:
             decisions=self._decisions,
             degraded_decisions=self._degraded,
             llm_tokens=tokens,
+            llm_token_budget=budget,
+            llm_tokens_remaining=remaining,
+            intel_enabled=bool(self.settings.intel.enabled and self.settings.intel.feeds),
+            intel_feeds=len(self.settings.intel.feeds or []),
             kill_switch=self._kill_switch_engaged,
             uptime_s=time.time() - self._started_at,
             last_error=self._last_error,
@@ -998,6 +1090,41 @@ def doctor(settings: Settings, *, check_network: bool = True) -> dict[str, Any]:
         bool(settings.symbols),
         ", ".join(settings.symbols) if settings.symbols else "no symbols configured",
     )
+
+    # The configured order floors are reported explicitly: an order that is
+    # blocked because it is smaller than the floor must be traceable to the
+    # configuration (and to the exchange filters below).
+    add(
+        "size-limits",
+        True,
+        f"min_order_size={settings.risk.min_order_size} (base asset), "
+        f"size_quantum={settings.risk.size_quantum}, "
+        f"min_order_notional={settings.risk.min_order_notional} (quote asset, 0 = off)",
+    )
+
+    budget = int(settings.grok.daily_token_budget or 0)
+    add(
+        "token-budget",
+        True,
+        f"{budget} tokens/day" if budget > 0 else "unlimited (daily_token_budget = 0)",
+    )
+
+    feeds = list(settings.intel.feeds or [])
+    if settings.intel.enabled and feeds:
+        add("intel", True, f"{len(feeds)} feed(s): news and sentiment are enabled")
+    elif settings.intel.enabled:
+        add(
+            "intel",
+            True,
+            "enabled but no feeds configured: the model still sees no news "
+            "and no sentiment (add intel.feeds to change this)",
+        )
+    else:
+        add(
+            "intel",
+            True,
+            "disabled: the model sees no news and no sentiment (intel.enabled = false)",
+        )
 
     if settings.grok.enabled:
         import os
@@ -1043,15 +1170,28 @@ def doctor(settings: Settings, *, check_network: bool = True) -> dict[str, Any]:
 
     if check_network:
         try:
-            symbol = settings.symbols[0] if settings.symbols else "BTCUSDT"
-            price = client.get_ticker_price(symbol)
-            add("binance-api", True, f"reachable, {symbol} = {price}")
-        except Exception as exc:  # noqa: BLE001 - doctor reports, never raises
-            add("binance-api", False, f"unreachable: {exc}")
+            try:
+                symbol = settings.symbols[0] if settings.symbols else "BTCUSDT"
+                price = client.get_ticker_price(symbol)
+                add("binance-api", True, f"reachable, {symbol} = {price}")
+            except Exception as exc:  # noqa: BLE001 - doctor reports, never raises
+                add("binance-api", False, f"unreachable: {exc}")
+            for symbol in settings.symbols:
+                try:
+                    filters = client.symbol_filters(symbol)
+                except Exception as exc:  # noqa: BLE001 - doctor reports, never raises
+                    add(f"filters-{symbol}", False, f"could not read the exchange filters: {exc}")
+                    continue
+                add(
+                    f"filters-{symbol}",
+                    True,
+                    f"tick={filters.get('tick_size')}, step={filters.get('step_size')}, "
+                    f"min_qty={filters.get('min_qty')}, min_notional={filters.get('min_notional')}",
+                )
         finally:
             if session is not None:
                 session.close()
     return report
 
 
-__all__ = ["TradingApp", "AppStatus", "build_app", "doctor"]
+__all__ = ["TradingApp", "AppStatus", "build_app", "build_news_aggregator", "doctor"]

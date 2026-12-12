@@ -24,7 +24,7 @@ DECISION = {
     "action": "BUY",
     "symbol": "BTCUSDT",
     "confidence": 0.75,
-    "suggested_position_pct": 0.05,
+    "position_percent": 5.0,
     "stop_loss": 59000.0,
     "take_profit": 65000.0,
     "rationale": "momentum",

@@ -15,7 +15,7 @@ VALID = {
     "action": "BUY",
     "symbol": "BTCUSDT",
     "confidence": 0.8,
-    "suggested_position_pct": 0.1,
+    "position_percent": 10.0,
     "stop_loss": 60000.0,
     "take_profit": 66000.0,
     "rationale": "breakout",
@@ -28,7 +28,7 @@ def test_valid_payload_parses():
     assert decision.action is Action.BUY
     assert decision.symbol == "BTCUSDT"
     assert decision.confidence == 0.8
-    assert decision.suggested_position_pct == 0.1
+    assert decision.position_percent == 10.0
     assert decision.stop_loss == 60000.0
     assert decision.take_profit == 66000.0
     assert decision.rationale == "breakout"
@@ -49,7 +49,7 @@ def test_extra_keys_are_kept_in_raw():
 def test_missing_optional_keys_use_defaults():
     decision = TradingDecision.from_dict({"action": "SELL", "symbol": "ETHUSDT"})
     assert decision.confidence == 0.0
-    assert decision.suggested_position_pct == 0.0
+    assert decision.position_percent == 0.0
     assert decision.stop_loss is None
     assert decision.take_profit is None
     assert decision.rationale == ""
@@ -63,11 +63,13 @@ def test_missing_optional_keys_use_defaults():
         {**VALID, "action": 7},
         {**VALID, "symbol": ""},
         {**VALID, "symbol": 42},
-        {**VALID, "confidence": 1.5},
+        {**VALID, "confidence": 150.0},
         {**VALID, "confidence": -0.1},
         {**VALID, "confidence": "high"},
-        {**VALID, "suggested_position_pct": 2.0},
-        {**VALID, "suggested_position_pct": "10%"},
+        {**VALID, "position_percent": 150.0},
+        {**VALID, "position_percent": -1.0},
+        {**VALID, "position_percent": "10%"},
+        {**VALID, "position_percent": True},
         {**VALID, "stop_loss": -1.0},
         {**VALID, "stop_loss": "abc"},
         {**VALID, "take_profit": 0.0},
@@ -104,7 +106,7 @@ def test_decision_json_schema_structure():
         "action",
         "symbol",
         "confidence",
-        "suggested_position_pct",
+        "position_percent",
         "stop_loss",
         "take_profit",
         "rationale",

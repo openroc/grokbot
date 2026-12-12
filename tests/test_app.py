@@ -93,7 +93,7 @@ def buy_proposal(symbol: str = "BTCUSDT", **overrides: Any) -> TradingDecision:
         "action": "BUY",
         "symbol": symbol,
         "confidence": 0.8,
-        "suggested_position_pct": 0.1,
+        "position_percent": 10.0,
         "stop_loss": 0.39,
         "take_profit": 0.48,
         "rationale": "momentum",

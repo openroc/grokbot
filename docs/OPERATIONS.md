@@ -32,6 +32,9 @@ grokbot doctor --offline
 | `config` | 模式与资金 |
 | `risk-limits` | 风控限额是否通过校验 |
 | `symbols` | 是否配置了交易对 |
+| `size-limits` | 数量下限口径：`min_order_size`（基础数量）、`size_quantum`（兜底步进）、`min_order_notional`（名义金额，`0` = 关闭） |
+| `token-budget` | 每日 token 上限（`0` = 不限） |
+| `intel` | 新闻/情绪是否启用；关闭时会明确提示「模型看不到任何新闻与情绪」 |
 | `grok-api-key` | `XAI_API_KEY` 是否已设置（**只检查存在性，不打印值**） |
 | `grok-model` | 模型 ID |
 | `binance-credentials` | 仅 `live` 模式检查 Binance 凭证 |
@@ -42,6 +45,9 @@ grokbot doctor --offline
 ```bash
 grokbot doctor
 ```
+
+联网时还会对每个交易对加一项 `filters-<SYMBOL>`，打印交易所报告的
+`tick / step / min_qty / min_notional`，用来核对第 2 节说的两个下限。
 
 所有检查项 `ok` 才继续。任一失败都会让整体 `ok: false`。
 
@@ -64,7 +70,16 @@ grokbot paper --iterations 50         # 跑 50 轮
 grokbot decide --symbol BTCUSDT   # 只让模型给一个提议，不下单
 ```
 
-确认模型的输出符合预期（动作合理、止损方向正确、仓位不夸张）再跑长一点。
+`decide` 会抓取当前盘口、K 线（并据此算出技术指标）、新闻与情绪，
+把它们一起喂给模型；输出里的 `context` 字段是这次上下文的体检表：
+
+```json
+"context": {"candles": 20, "indicators": ["sma_20", "rsi_14"], "news": 0, "sentiment": false}
+```
+
+`candles` 为 0 说明行情没接上（模型只能瞎猜）；`news`/`sentiment` 为空说明
+`intel` 没开或没配 feed。确认模型的输出符合预期（动作合理、止损方向正确、
+仓位不夸张）再跑长一点。
 
 ---
 
@@ -105,6 +120,29 @@ heartbeat: equity=1000.00 cash=900.12 positions=1 decisions=14 (degraded 0) orde
 
 **`degraded` 持续增长 = 模型层在持续失败**（超时、鉴权、预算耗尽、解析失败）。
 此时机器人不会下单，但也不会自己恢复。
+
+### 5.1.1 Token 预算余量
+
+`paper` / `live` 结束时会打印一份状态 JSON，其中：
+
+| 字段 | 含义 |
+| --- | --- |
+| `llm_tokens` | 本次运行累计消耗的 token（含工具调用的每一轮） |
+| `llm_token_budget` | 配置的每日上限（`0` = 不限） |
+| `llm_tokens_remaining` | 剩余额度（预算为 0 时恒为 0） |
+| `intel_enabled` | 新闻/情绪是否真的开着（`intel.enabled` 为真**且**至少配了一个源） |
+| `intel_feeds` | 配置的新闻源数量（`0` 表示模型看不到任何新闻与情绪） |
+
+剩余额度低于 20% 时会打一条 `the daily token budget is running low` 警告并
+发一次 `budget` 告警；额度耗尽后**所有决策降级为 HOLD**，日志里是
+`the daily token budget is exhausted`。
+
+> 单次决策的 token 用量 = 该次对话**所有轮次**之和（首轮 + 每次工具往返），
+> 与 `llm_tokens` 的累计口径一致，不再出现「审计表里一次决策只有几十 token、
+> 实际消耗上万」的对不上的情况。
+> 按实测约 1 万 token/决策估算，`daily_token_budget=2000000` 配合
+> `triggers.interval_s=900`（2 个标的约 8 次/小时 ≈ 80k token/小时）可支撑约
+> 一个工作日的连续评估；再往上跑就要同时抬预算和拉长间隔。
 
 ### 5.2 审计库
 
@@ -205,6 +243,9 @@ grokbot kill-switch toggle
 | `max_total_exposure` | 敞口已满 | 正常，等仓位平掉 |
 | `max_orders_per_minute` / `max_orders_per_day` | 频率超限 | 正常保护 |
 | `min_confidence` | 模型置信度不够 | 正常；想放宽就调 `risk.min_confidence` |
+| `min_order_size` | 数量太小 | 看提示里的 `the configured minimum` 还是 `the exchange minimum`：前者是 `risk.min_order_size`（**基础数量**口径，当前 `0.00001`），后者是交易所 `minQty` |
+| `min_order_notional` | 名义金额太小 | `risk.min_order_notional`（当前 5 USDT，名义金额口径）或交易所 `NOTIONAL` 下限；两者都只拦**开仓单**，减仓/平仓单豁免本地的数量下限、名义下限与同时挂单上限 |
+| `min_order_notional`（出现在保护性平仓失败里） | 仓位名义额已低于交易所下限 | 交易所规则无法豁免（现货 dust 卖不掉）。机器人会保留保护位并告警，需人工介入 |
 | `price_out_of_range` / `price_tick` | 价格或精度不合规 | 检查 `size_quantum` 是否匹配交易所 `stepSize` |
 | `duplicate_order` | 重复委托 | 正常保护 |
 | `max_price_deviation` | 价格偏离参考价超 5% | 行情剧烈波动时的正常保护 |

@@ -7,6 +7,7 @@ rules that turn a raw model response into a :class:`TradingDecision`.
 from __future__ import annotations
 
 import json
+import logging
 import re
 from dataclasses import dataclass, field
 from enum import Enum
@@ -14,8 +15,19 @@ from typing import Any, Mapping
 
 from ..errors import GrokBotError
 
+logger = logging.getLogger(__name__)
+
 #: Number of characters that roughly equals one token (rough heuristic).
 CHARS_PER_TOKEN = 4
+
+#: Wire key used before the percent contract (a fraction of the bankroll).
+LEGACY_POSITION_KEY = "suggested_position_pct"
+
+#: Largest position size the model may ask for, in percent of the bankroll.
+MAX_POSITION_PERCENT = 100.0
+
+#: Largest confidence value the model may send (read as a percentage).
+MAX_CONFIDENCE_PERCENT = 100.0
 
 #: Reasoning blocks emitted by thinking models (MiniMax, DeepSeek-R1, ...).
 _THINK_BLOCK = re.compile(r"<think>.*?</think>", re.IGNORECASE | re.DOTALL)
@@ -80,14 +92,74 @@ def _require_text(value: Any, name: str) -> str:
     return value
 
 
+def _parse_confidence(value: Any) -> float:
+    """Read the model's confidence as a fraction in ``[0.0, 1.0]``.
+
+    The wire contract is a **fraction** (``0.62`` means 62%).  Models often
+    answer with a percentage instead (``45`` meaning 45%), and the gateway
+    does not enforce the JSON schema, so a percentage is accepted and
+    converted here instead of dropping a valid proposal.
+
+    Args:
+        value: Raw ``confidence`` value from the model payload.
+
+    Returns:
+        The confidence as a fraction in ``[0.0, 1.0]``.
+
+    Raises:
+        DecisionError: if the value is not a number in ``[0, 100]``.
+    """
+    number = _require_number(
+        value, "confidence", low=0.0, high=MAX_CONFIDENCE_PERCENT
+    )
+    if number <= 1.0:
+        return number
+    logger.warning(
+        "proposal sent confidence=%.4f as a percentage; it is read as %.4f (fraction)",
+        number,
+        number / 100.0,
+    )
+    return number / 100.0
+
+
+def _parse_position_percent(data: Mapping[str, Any]) -> float:
+    """Read the requested position size as a percentage of the bankroll.
+
+    The wire contract is a **percentage** (``3`` means 3% of the bankroll).
+    The legacy key ``suggested_position_pct`` carried a *fraction*; it is
+    still accepted, but it is read as a percentage as well - the gateway
+    does not enforce the JSON schema, so the model may keep answering with
+    the old key and dropping the proposal would lose a valid signal.
+    """
+    if "position_percent" in data:
+        return _require_number(
+            data["position_percent"], "position_percent", low=0.0, high=MAX_POSITION_PERCENT
+        )
+    if LEGACY_POSITION_KEY in data:
+        value = _require_number(
+            data[LEGACY_POSITION_KEY], LEGACY_POSITION_KEY, low=0.0, high=MAX_POSITION_PERCENT
+        )
+        logger.warning(
+            "proposal used the deprecated %s field; it is read as a percentage of the bankroll",
+            LEGACY_POSITION_KEY,
+        )
+        return value
+    return 0.0
+
+
 @dataclass(frozen=True)
 class TradingDecision:
-    """A single trade proposal produced by the model."""
+    """A single trade proposal produced by the model.
+
+    ``position_percent`` is the requested position size as a **percentage of
+    the bankroll** (``3`` means 3%).  The fraction used for order sizing is
+    derived from it, never stored twice.
+    """
 
     action: Action
     symbol: str
     confidence: float = 0.0
-    suggested_position_pct: float = 0.0
+    position_percent: float = 0.0
     stop_loss: float | None = None
     take_profit: float | None = None
     rationale: str = ""
@@ -111,10 +183,8 @@ class TradingDecision:
             raise DecisionError("symbol must be a non-empty string")
         symbol = symbol.strip()
 
-        confidence = _require_number(data.get("confidence", 0.0), "confidence", low=0.0, high=1.0)
-        position_pct = _require_number(
-            data.get("suggested_position_pct", 0.0), "suggested_position_pct", low=0.0, high=1.0
-        )
+        confidence = _parse_confidence(data.get("confidence", 0.0))
+        position_percent = _parse_position_percent(data)
         stop_loss = _require_optional_positive(data.get("stop_loss"), "stop_loss")
         take_profit = _require_optional_positive(data.get("take_profit"), "take_profit")
         rationale = _require_text(data.get("rationale", ""), "rationale")
@@ -124,7 +194,7 @@ class TradingDecision:
             action=action,
             symbol=symbol,
             confidence=confidence,
-            suggested_position_pct=position_pct,
+            position_percent=position_percent,
             stop_loss=stop_loss,
             take_profit=take_profit,
             rationale=rationale,
@@ -138,7 +208,7 @@ class TradingDecision:
             "action": self.action.value,
             "symbol": self.symbol,
             "confidence": self.confidence,
-            "suggested_position_pct": self.suggested_position_pct,
+            "position_percent": self.position_percent,
             "stop_loss": self.stop_loss,
             "take_profit": self.take_profit,
             "rationale": self.rationale,
@@ -154,7 +224,7 @@ DECISION_JSON_SCHEMA: dict[str, Any] = {
         "action",
         "symbol",
         "confidence",
-        "suggested_position_pct",
+        "position_percent",
         "stop_loss",
         "take_profit",
         "rationale",
@@ -170,14 +240,21 @@ DECISION_JSON_SCHEMA: dict[str, Any] = {
         "confidence": {
             "type": "number",
             "minimum": 0.0,
-            "maximum": 1.0,
-            "description": "Confidence in the proposal between 0 and 1.",
+            "maximum": 100.0,
+            "description": (
+                "Confidence in the proposal as a fraction between 0 and 1 "
+                "(0.62 means 62%). A value above 1 is read as a percentage "
+                "(45 means 45%)."
+            ),
         },
-        "suggested_position_pct": {
+        "position_percent": {
             "type": "number",
             "minimum": 0.0,
-            "maximum": 1.0,
-            "description": "Suggested position size as a fraction of the bankroll.",
+            "maximum": 100.0,
+            "description": (
+                "Suggested position size as a PERCENTAGE of the bankroll: "
+                "3 means 3% of the bankroll, never 0.03."
+            ),
         },
         "stop_loss": {
             # ``anyOf`` instead of ``"type": ["number", "null"]``: several
@@ -305,6 +382,9 @@ __all__ = [
     "DecisionError",
     "TradingDecision",
     "DECISION_JSON_SCHEMA",
+    "LEGACY_POSITION_KEY",
+    "MAX_POSITION_PERCENT",
+    "MAX_CONFIDENCE_PERCENT",
     "build_response_format",
     "estimate_tokens",
     "strip_reasoning",

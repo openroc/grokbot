@@ -36,20 +36,28 @@
 
 ```
 ① 目标名义额 = 权益 × weight ÷ 价格
-   其中 weight = clamp(suggested_position_pct, 0, 1)（模型要求的占总资金比例）
+   其中 weight = clamp(position_percent ÷ 100, 0, 1)
+   （模型给出的 `position_percent` 是占总资金的**百分比**，如 3 = 3%；
+     单位换算只在 `decision.size_weight()` 这一处发生）
 ② 风险预算额 = 权益 × risk_per_trade ÷ max(0.01, max_price_deviation × 价格)
    实际基础仓位 = min(①, ②)
 ③ 单市场上限 = 权益 × max_position_per_market ÷ 价格  （减掉当前持仓）
 ④ 流动性上限 = 可见深度 × max_book_participation
 ⑤ 单笔上限   = max_order_size
 ⑥ 现金上限   = (现金 − 现金 × min_cash_reserve) ÷ 价格   （仅买入）
-⑦ 量化       = 向下取整到 size_quantum 的整数倍
+⑦ 量化       = 向下取整到「交易所 stepSize」的整数倍
 ```
 
 第④ 步的含义：**永远不吞掉整个盘口**。吃掉 25% 以上的挂单量，实际成交价会远差于
 挂单价，那笔交易的真实风险远超模型设想的止损距离。
 
 第⑦ 步保证数量符合交易所的 `stepSize`，避免下单被交易所拒绝。
+**步进取自交易所**（`LOT_SIZE.stepSize`，启动时按 symbol 登记到
+`RiskManager.set_step_size()`）；symbol 未登记时才回落到配置的 `size_quantum`。
+这一步很关键：`size_quantum` 是兜底值，若它比交易所的粒度粗，小仓位会被
+**直接取整成 0**——例如 1000 USDT 本金、1% 仓位、BTC 价 47660 时，
+`size_quantum=0.001` 会把 0.00021 BTC 抹成 0，而交易所实际的
+`stepSize=0.00001` 本可以正常成交。
 
 **卖出是减仓**：SELL 的数量就是当前多头持仓本身（减仓不吃风险预算，也不受
 `risk_per_trade` 约束），再依次套用③④⑤⑦。没有多头持仓时数量为 0，
@@ -111,8 +119,9 @@
 | 4 | `price_out_of_range` | 价格是否在绝对区间内 | `min_price` / `max_price` |
 | 5 | `price_tick` | 价格是否为 tick size 的整数倍 | 按 symbol 取交易所 `tickSize` |
 | 6 | `max_price_deviation` | 与参考价的偏离是否超限 | `max_price_deviation`（5%） |
-| 7 | `min_order_size` | 数量是否过小 | `min_order_size`（0.001） |
-| 8 | `max_order_size` | 数量是否过大 | `max_order_size`（5.0） |
+| 7 | `min_order_size` | 数量是否过小 | 配置下限 `min_order_size` 与交易所 `minQty` **取更严者**（仅开仓单） |
+| 8 | `min_order_notional` | 名义金额（数量 × 价格）是否低于下限 | 配置 `min_order_notional` 与交易所 `NOTIONAL` 下限取更严者（仅开仓单） |
+| 9 | `max_order_size` | 数量是否过大 | `max_order_size`（5.0）（仅开仓单） |
 
 ### 2.1 去重指纹
 
@@ -150,6 +159,69 @@ fingerprint = sha256(raw)[:16]
 `new_client_order_id()` 给每张订单生成稳定 ID，**重试时复用同一个 ID**。
 这样即使网络超时后重发，交易所也只会把它认作同一张订单，不会变成两张。
 这是 OMS 幂等性的基础。
+
+### 2.5 交易所过滤器：数量与名义金额下限
+
+启动时（`setup_collector()` → `_load_tick_sizes()`）按 symbol 读取交易所过滤器，
+登记到 `GuardSet`：
+
+| 过滤器 | 登记位置 | 作用 |
+| --- | --- | --- |
+| `PRICE_FILTER.tickSize` | `guards.set_tick_size()` | 价格对齐（见 2.3） |
+| `LOT_SIZE.stepSize` | `risk.set_step_size()` | 数量量化网格（见 1.1 第⑦步） |
+| `LOT_SIZE.minQty` / `maxQty` | `guards.set_min_order()` | 数量下限 |
+| `NOTIONAL` / `MIN_NOTIONAL.minNotional` | `guards.set_min_order()` | 名义金额下限 |
+
+**下限取「更严的那个」**：配置值与交易所值都参与校验，报错信息会写明是哪一边拦的
+（`the configured minimum` / `the exchange minimum`），便于定位。
+
+> ℹ️ `risk.min_order_size` 仍是**基础数量**口径，但当前配置已改为**名义金额口径**：
+> `min_order_size` / `size_quantum` 都压到 `0.00001`（交易所 `stepSize` 级别，
+> BTC 约 0.5 USDT），真正的下限由 `risk.min_order_notional: 5.0`（5 USDT ≈
+> 1000 USDT 本金的 0.5%）与交易所的 `NOTIONAL` 共同把关。
+> 这样模型请求 1%~3% 的 BTC 小单（1000 USDT 本金下约 10~30 USDT）可以正常成交，
+> 不再被「0.001 BTC ≈ 48 USDT ≈ 本金 4.8%」的基础数量门槛挡下；
+> 小于 5 USDT 的单仍然会被 `min_order_notional` 拦下（这是刻意的下限）。
+>
+> 若要更保守，把 `min_order_notional` 调大即可（它是计价货币口径，与币价无关）；
+> `min_order_size` 与 `size_quantum` 必须满足 `size_quantum ≤ min_order_size`。
+
+### 2.6 减仓 / 保护性平仓：豁免本地开仓下限
+
+`ExecutionEngine.execute()` 会判断这张单是否在**减少已有仓位**（卖出有长仓、
+买入有空仓），判断口径与 `RiskManager.evaluate()` 里的 `reducing` 完全一致。
+减仓单在守卫层的待遇与开仓单不同：
+
+| 守卫 | 开仓单 | 减仓 / 平仓单 |
+| --- | --- | --- |
+| `kill_switch` | 生效 | **生效**（人工急停永远优先） |
+| `max_open_orders` | 生效 | **豁免**（订单簿忙不能挡住退出） |
+| `duplicate_order` | 生效（60s 窗口内完全相同即拒） | 只在**同样的单还挂着**时才算重复；已成交 / 已撤销的退出允许重试 |
+| `price_out_of_range` / `price_tick` / `max_price_deviation` | 生效 | 生效（价格仍须合规） |
+| `min_order_size`（配置值） | 生效 | **豁免** |
+| `min_order_notional`（配置值） | 生效 | **豁免** |
+| `max_order_size` | 生效 | **豁免** |
+| 交易所 `minQty` | 生效 | 生效 |
+| 交易所 `NOTIONAL` 下限 | 生效 | 生效 |
+
+理由：这些本地下限的作用是**不让灰尘单进场**；如果它们也拦平仓，一个名义额
+已经跌到下限以下的仓位就再也平不掉，只能裸奔。交易所自己的下限不豁免——那是
+交易所的硬规则，本地规则无法豁免它。
+
+风控层同理：`RiskManager.check_limits(reducing=True)` 在日亏 / 回撤 / 敞口熔断
+触发时放行减仓单（保护性平仓优先于限额保护），但**频率限制仍然生效**
+（每分钟 / 每天下单数）。
+
+> ℹ️ **现货没有 reduce-only 这个概念**。Binance 现货下单接口（`POST /api/v3/order`）
+> 的参数表里没有 `reduceOnly`（它是合约的字段），因此客户端不再下发这个参数；
+> 平仓单就是一张普通的限价卖单。相应地，现货的 `NOTIONAL` / `MIN_NOTIONAL`
+> 过滤器对平仓单同样生效（官方表述：`price * quantity >= minNotional`），
+> **没有**「减仓可豁免」的说法。
+>
+> 因此一个名义额已经低于交易所下限的仓位，**在交易所层面就无法用订单平掉**
+> （dust 卖不掉）。此时机器人会明确报 `min_order_notional`、保留保护位并发出
+> critical 告警，而不是发一笔注定被拒的单——这需要人工介入，属于交易所规则
+> 造成的已知边界，不是可以本地修复的问题。
 
 ---
 
@@ -264,9 +336,10 @@ risk:
   max_orders_per_day: 200
   max_open_orders: 8
   max_price_deviation: 0.05     # 价格偏离参考价 5%
-  min_order_size: 0.001
+  min_order_size: 0.00001
   max_order_size: 5.0
-  size_quantum: 0.001           # 数量步进
+  size_quantum: 0.00001       # 数量步进（交易所 stepSize 已知时以交易所为准）
+  min_order_notional: 5.0     # 名义金额下限（USDT）
   stop_loss_pct: 0.02           # 系统级止损 2%
   max_book_participation: 0.25  # 最多吃 25% 可见深度
   max_leverage: 1.0             # 现货，无杠杆

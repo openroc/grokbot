@@ -1,6 +1,6 @@
 # grokbot verification report
 
-- Generated: `2026-12-12T09:46:25+00:00`
+- Generated: `2026-12-12T13:29:59+00:00`
 - Python: `3.11.15`
 - Platform: `Windows 10 (AMD64)`
 - Command: `python scripts/verify.py`
@@ -10,12 +10,12 @@
 | metric | value |
 | --- | --- |
 | exit code | 0 |
-| tests collected | 363 |
-| passed | 363 |
+| tests collected | 424 |
+| passed | 424 |
 | failed | 0 |
 | errors | 0 |
 | skipped | 0 |
-| duration | 6.16 s |
+| duration | 6.768 s |
 
 ### Test files
 
@@ -30,16 +30,21 @@
 | `tests/test_decision.py` | 14/14 passed | |
 | `tests/test_engine.py` | 9/9 passed | |
 | `tests/test_features.py` | 10/10 passed | |
+| `tests/test_fix_confidence_percent.py` | 12/12 passed | |
+| `tests/test_fix_context_sizing.py` | 14/14 passed | |
 | `tests/test_fix_intel_triggers.py` | 11/11 passed | |
 | `tests/test_fix_killswitch.py` | 7/7 passed | |
 | `tests/test_fix_llm_http.py` | 36/36 passed | |
+| `tests/test_fix_min_order_notional.py` | 15/15 passed | |
 | `tests/test_fix_monitoring_models.py` | 7/7 passed | |
+| `tests/test_fix_position_percent.py` | 13/13 passed | |
+| `tests/test_fix_reducing_orders.py` | 5/5 passed | |
 | `tests/test_guards.py` | 12/12 passed | |
 | `tests/test_http.py` | 9/9 passed | |
 | `tests/test_intel.py` | 18/18 passed | |
 | `tests/test_killswitch.py` | 6/6 passed | |
 | `tests/test_llm_grok.py` | 12/12 passed | |
-| `tests/test_llm_schema.py` | 21/21 passed | |
+| `tests/test_llm_schema.py` | 23/23 passed | |
 | `tests/test_llm_tools.py` | 10/10 passed | |
 | `tests/test_marketdata.py` | 6/6 passed | |
 | `tests/test_monitoring.py` | 4/4 passed | |
@@ -58,7 +63,7 @@ No failing tests.
 
 | scenario | seed | steps | reject rate | fill ratio | trades | return | max DD | Sharpe | risk blocks | exit |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| calm | 42 | 400 | 0.0 | 1.0 | 29 | -0.47% | 1.09% | -0.411 | 70 | 0 |
+| calm | 42 | 400 | 0.0 | 1.0 | 29 | -0.27% | 0.75% | -0.300 | 77 | 0 |
 | volatile | 13 | 400 | 0.0 | 1.0 | 7 | -0.35% | 1.91% | -0.075 | 0 | 0 |
 | illiquid | 7 | 400 | 0.0 | 1.0 | 0 | 0.00% | 0.00% | 0.000 | 0 | 0 |
 | stressed | 99 | 400 | 0.25 | 0.6 | 0 | 0.00% | 0.00% | 0.000 | 0 | 0 |
@@ -67,10 +72,11 @@ No failing tests.
 
 ## Determinism check
 
-- Two consecutive runs of the same seeded simulation produced identical output (sha256[:16] = `0b5f03cf4e45961c`).
+- Two consecutive runs of the same seeded simulation produced identical output (sha256[:16] = `0c6df5c0cbb9f7b8`).
 
 ## Environment constraints
 
-- This machine has no outbound internet access to api.x.ai / api.binance.com, so live API calls and live paper trading could not be executed here; every live code path is covered by mocked-transport unit tests.
+- The unit-test suite itself is fully offline: every code path that touches an external dependency is covered by mocked-transport / mocked-session tests, and the simulations below use synthetic market data generated in-process.
+- Live connectivity was checked separately and is NOT part of this run: `grokbot doctor` reached api.binance.com and `grokbot decide` reached the model through an OpenAI-compatible gateway. The official api.x.ai endpoint and real exchange order execution (fills, cancels, partial fills) remain unverified.
 - All simulations above use synthetic market data generated in-process and are fully reproducible from the recorded seed.
 - The simulation SHA-256 is stable within one Python version. It differs across versions (CPython 3.12 changed float repr), so compare the metrics and risk_blocks numbers across interpreters, not the hash.

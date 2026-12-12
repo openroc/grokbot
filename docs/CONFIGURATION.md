@@ -141,9 +141,10 @@ pip install "grokbot[proxy]"
 | `max_orders_per_day` | `200` | `> 0` | 每日下单上限 |
 | `max_open_orders` | `8` | — | 未完成订单数上限 |
 | `max_price_deviation` | `0.05` | `(0,1]` | 与参考价的最大偏离 |
-| `min_order_size` | `0.001` | `> 0` | 最小下单量 |
+| `min_order_size` | `0.00001` | `> 0` | 最小下单量，**基础数量口径**（BTC 即 0.00001 BTC ≈ 0.5 USDT），不是计价货币金额 |
 | `max_order_size` | `5.0` | `≥ min_order_size` | 最大下单量 |
-| `size_quantum` | `0.001` | `(0, min_order_size]` | 数量步进 |
+| `size_quantum` | `0.00001` | `(0, min_order_size]` | 数量步进**兜底值**；交易所 `stepSize` 已知时以交易所为准 |
+| `min_order_notional` | `5.0` | `≥ 0` | 名义金额下限（计价货币，如 USDT）；`0` = 关闭该检查，交易所自带的下限始终生效 |
 | `stop_loss_pct` | `0.02` | `(0,1]` | 系统级浮亏强平（**当前仅回测链路生效**） |
 | `max_book_participation` | `0.25` | `(0,1]` | 最多吃掉多少比例的可见深度 |
 | `max_leverage` | `1.0` | `≥ 1` | 杠杆上限（现货恒为 1） |
@@ -153,6 +154,21 @@ pip install "grokbot[proxy]"
 
 交叉校验：`max_position_per_market` 不得大于 `max_total_exposure`；
 `size_quantum` 不得大于 `min_order_size`。
+
+**两个下限的分工**：`min_order_size` 是基础数量下限，`min_order_notional` 是名义金额
+下限。交易所报告的 `minQty` 与 `NOTIONAL` 下限**始终**参与校验，实际生效的是
+「配置值与交易所值中更严的那个」。
+
+> **配置的三个下限只管开仓**：减仓 / 保护性平仓单豁免 `min_order_size`、
+> `min_order_notional` 与 `max_order_size`（详见 `docs/RISK_CONTROLS.md` 2.6），
+> 否则名义额已经跌破下限的仓位就再也平不掉。交易所自己的 `minQty` / `NOTIONAL`
+> 下限对减仓单仍然生效——那是交易所的硬规则。
+
+> **当前配置走的是「名义金额口径」**：`min_order_size` / `size_quantum` 都压到
+> `0.00001`（交易所 `stepSize` 级别），真正的下限由 `min_order_notional: 5.0`
+> （5 USDT ≈ 1000 USDT 本金的 0.5%）和交易所的 `NOTIONAL` 共同把关。
+> 这样模型请求 1%~3% 的 BTC 小单（1000 USDT 本金下约 10~30 USDT）可以正常成交，
+> 而不会因为「0.001 BTC ≈ 48 USDT ≈ 本金 4.8%」的基础数量门槛被挡下。
 
 **调整建议**：第一次跑实盘前，先把 `bankroll` 设成你实际账户的权益，
 其余保持默认。想更保守就把 `risk_per_trade` 降到 `0.005`、
@@ -209,7 +225,7 @@ pip install "grokbot[proxy]"
 | `max_tokens` | `1024` | `> 0` | 单次最大输出 token |
 | `timeout_s` | `30.0` | `> 0` | 硬超时；超时降级 HOLD |
 | `max_tool_rounds` | `3` | `≥ 0` | 工具调用最大轮数 |
-| `daily_token_budget` | `500000` | `≥ 0` | 每日 token 上限；`0` = 不限 |
+| `daily_token_budget` | `2000000` | `≥ 0` | 每日 token 上限；`0` = 不限。剩余不足 20% 时告警一次，耗尽后所有决策降级为 HOLD |
 | `enable_live_search` | `false` | — | 是否启用服务端 `web_search` |
 | `conversation_id` | `""` | — | 会话 ID，用于服务端缓存 |
 | `system_prompt` | `""` | — | 自定义系统提示词；留空用内置 |
@@ -246,7 +262,7 @@ grok:
 | 键 | 默认 | 校验 | 说明 |
 | --- | --- | --- | --- |
 | `enabled` | `true` | — | 是否启用门控 |
-| `interval_s` | `300.0` | `> 0` | 定时触发间隔 |
+| `interval_s` | `900.0` | `> 0` | 定时触发间隔 |
 | `event_price_move_pct` | `0.03` | `(0,1]` | 价格异动阈值 |
 | `event_atr_spike` | `2.5` | — | ATR 尖峰倍数 |
 | `event_news` | `true` | — | 有新闻时触发 |
@@ -260,13 +276,16 @@ grok:
 
 | 键 | 默认 | 校验 | 说明 |
 | --- | --- | --- | --- |
-| `enabled` | `false` | — | 是否启用新闻抓取 |
+| `enabled` | `true` | — | 是否启用新闻抓取 |
 | `feeds` | `[]` | — | RSS 源列表 |
 | `lookback_minutes` | `120` | `> 0` | 回看窗口 |
 | `max_items` | `20` | `> 0` | 最多保留条数 |
 | `request_timeout_s` | `10.0` | `> 0` | 抓取超时 |
 | `use_grok_sentiment` | `false` | — | 是否用模型做情绪打分（默认用词典） |
 | `min_relevance` | `0.2` | — | 相关度阈值 |
+
+> `feeds: []` 时，**模型看不到任何新闻与情绪**（快照里的 `news` / `sentiment` 为空），
+> 即使 `enabled: true` 也一样。`grokbot doctor` 会明确提示这一点。
 
 ---
 
@@ -372,9 +391,10 @@ risk:
   max_orders_per_day: 200
   max_open_orders: 8
   max_price_deviation: 0.05
-  min_order_size: 0.001
+  min_order_size: 0.00001
   max_order_size: 5.0
-  size_quantum: 0.001
+  size_quantum: 0.00001
+  min_order_notional: 5.0
   stop_loss_pct: 0.02
   max_book_participation: 0.25
   max_leverage: 1.0
@@ -415,7 +435,7 @@ grok:
   max_tokens: 1024
   timeout_s: 30.0
   max_tool_rounds: 3
-  daily_token_budget: 500000
+  daily_token_budget: 2000000
   enable_live_search: false
   conversation_id: ""
   system_prompt: ""
@@ -424,7 +444,7 @@ grok:
 
 triggers:
   enabled: true
-  interval_s: 300.0
+  interval_s: 900.0
   event_price_move_pct: 0.03
   event_atr_spike: 2.5
   event_news: true
@@ -433,7 +453,7 @@ triggers:
   max_evaluations_per_hour: 20
 
 intel:
-  enabled: false
+  enabled: true
   feeds: []
   lookback_minutes: 120
   max_items: 20

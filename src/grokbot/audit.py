@@ -12,11 +12,52 @@ import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Mapping
 
 from .logging_setup import get_logger
 
 logger = get_logger("audit")
+
+#: Maximum number of characters of the stored decision context.
+CONTEXT_SUMMARY_MAX_CHARS = 16000
+
+#: Context sections that are dropped, in this order, when the summary does
+#: not fit into :data:`CONTEXT_SUMMARY_MAX_CHARS`.
+_CONTEXT_DROP_ORDER = ("candles", "news", "sentiment", "recent_decisions", "indicators")
+
+
+def context_summary(context: Mapping[str, Any], max_chars: int = CONTEXT_SUMMARY_MAX_CHARS) -> str:
+    """Serialise a decision context into a JSON string that always parses.
+
+    The audit store keeps the context of every decision so that a run can be
+    reconstructed afterwards.  A hard character cut used to truncate the JSON
+    in the middle of a string, which produced records that could not be
+    parsed again.  Instead the bulky sections are dropped until the payload
+    fits and the result is flagged with ``"_truncated": true``.
+    """
+    data = dict(context or {})
+    payload = json.dumps(data, default=str)
+    if len(payload) <= max_chars:
+        return payload
+    for key in _CONTEXT_DROP_ORDER:
+        if key not in data:
+            continue
+        data.pop(key)
+        data["_truncated"] = True
+        payload = json.dumps(data, default=str)
+        if len(payload) <= max_chars:
+            return payload
+    # Last resort: keep the small scalar fields only.
+    minimal = {
+        key: value
+        for key, value in data.items()
+        if isinstance(value, (bool, int, float, str)) or value is None
+    }
+    minimal["_truncated"] = True
+    payload = json.dumps(minimal, default=str)
+    if len(payload) <= max_chars:
+        return payload
+    return json.dumps({"symbol": str(context.get("symbol", "")), "_truncated": True})
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS decisions (
@@ -286,4 +327,5 @@ __all__ = [
     "OrderRecord",
     "SystemEvent",
     "AuditStore",
+    "context_summary",
 ]

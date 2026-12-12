@@ -96,19 +96,21 @@ def take_profit_on_correct_side(action: Action, price: Decimal, take_profit: flo
     return True
 
 
-def size_weight(suggested_position_pct: float, risk: RiskConfig) -> float:
-    """Map the suggested position size onto the order size.
+def size_weight(position_percent: float, risk: RiskConfig) -> float:
+    """Map the requested position size onto the order size.
 
-    ``suggested_position_pct`` is a fraction of the **bankroll** (the schema
-    and the system prompt both say so), so it is used directly: a proposal of
-    "10% of the bankroll" asks for a notional of ``equity * 0.10``.
+    ``position_percent`` is the **percentage of the bankroll** the model asked
+    for (``3`` means 3%); the wire contract is documented in the schema and
+    in the system prompt.  This is the single place where that percent
+    contract becomes a fraction: a proposal of "10% of the bankroll" asks for
+    a notional of ``equity * 0.10``.
 
     The per-market exposure cap (``risk.max_position_per_market``) is *not*
     folded into this number - it is an independent hard limit that the risk
     manager enforces on the resulting order.
     """
     del risk  # the cap is enforced by the risk manager, not by the weight
-    return max(0.0, min(1.0, float(suggested_position_pct)))
+    return max(0.0, min(1.0, float(position_percent) / 100.0))
 
 
 def hold_signal(
@@ -174,10 +176,11 @@ def screen_decision(
             decision,
         )
 
-    weight = size_weight(decision.suggested_position_pct, risk)
+    weight = size_weight(decision.position_percent, risk)
     metadata = {
         "rationale": decision.rationale,
         "time_horizon": decision.time_horizon,
+        "position_percent": decision.position_percent,
         "stop_loss": decision.stop_loss,
         "take_profit": decision.take_profit,
         "model_action": decision.action.value,
@@ -426,9 +429,9 @@ class DecisionEngine:
     _stop_on_correct_side = staticmethod(stop_on_correct_side)
     _take_profit_on_correct_side = staticmethod(take_profit_on_correct_side)
 
-    def _size_weight(self, suggested_position_pct: float) -> float:
-        """Map the suggested position size onto the risk budget."""
-        return size_weight(suggested_position_pct, self.risk)
+    def _size_weight(self, position_percent: float) -> float:
+        """Map the requested position size onto the risk budget."""
+        return size_weight(position_percent, self.risk)
 
     def _hold(
         self, symbol: str, reason: str, decision: TradingDecision | None = None

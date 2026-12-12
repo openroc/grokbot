@@ -50,9 +50,10 @@ risk:
   max_orders_per_day: 200
   max_open_orders: 8
   max_price_deviation: 0.05
-  min_order_size: 0.001         # smallest order in the quote asset
+  min_order_size: 0.00001      # smallest order size in the BASE asset (0.00001 BTC ~ 0.5 USDT); the real floor is min_order_notional
   max_order_size: 5.0
-  size_quantum: 0.001           # size step of the exchange symbol filter
+  size_quantum: 0.00001        # fallback quantity grid; the exchange step size wins when known
+  min_order_notional: 5.0      # floor in the quote asset (USDT); the exchange floor always applies as well
   stop_loss_pct: 0.02           # close a position when the unrealised loss reaches 2%
   max_book_participation: 0.25  # never take more than 25% of the visible top-3 depth
   max_leverage: 1.0             # spot only - no leverage
@@ -94,7 +95,7 @@ grok:
   max_tokens: 1024
   timeout_s: 30.0               # hard timeout; a timeout degrades to HOLD
   max_tool_rounds: 3
-  daily_token_budget: 500000
+  daily_token_budget: 2000000
   enable_live_search: false
   conversation_id: ""
   system_prompt: ""
@@ -103,7 +104,7 @@ grok:
 # -- when the model may think ------------------------------------------------
 triggers:
   enabled: true
-  interval_s: 300.0             # periodic evaluation
+  interval_s: 900.0             # periodic evaluation
   event_price_move_pct: 0.03    # price moved more than 3%
   event_atr_spike: 2.5          # ATR spike factor
   event_news: true              # relevant news arrived
@@ -113,8 +114,8 @@ triggers:
 
 # -- news / sentiment --------------------------------------------------------
 intel:
-  enabled: false
-  feeds: []
+  enabled: true
+  feeds: []                     # fill in the RSS feed URLs to use
   lookback_minutes: 120
   max_items: 20
   request_timeout_s: 10.0

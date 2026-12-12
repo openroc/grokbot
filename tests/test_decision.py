@@ -26,7 +26,7 @@ def proposal(**overrides) -> TradingDecision:
         "action": "BUY",
         "symbol": "BTCUSDT",
         "confidence": 0.8,
-        "suggested_position_pct": 0.1,
+        "position_percent": 10.0,
         "stop_loss": 39.0,
         "take_profit": 48.0,
         "rationale": "breakout",
@@ -101,13 +101,15 @@ def test_hold_action_stays_hold():
 
 
 def test_size_weight_is_capped():
-    # ``suggested_position_pct`` is a fraction of the bankroll and is used
-    # directly; the per-market cap is enforced by the risk manager, not by
-    # the weight.
+    # ``position_percent`` is a percentage of the bankroll and is converted
+    # into a fraction once; the per-market cap is enforced by the risk
+    # manager, not by the weight.
     risk = risk_config()
     risk.max_position_per_market = 0.25
-    assert size_weight(0.125, risk) == pytest.approx(0.125)
-    assert size_weight(10.0, risk) == 1.0
+    assert size_weight(12.5, risk) == pytest.approx(0.125)
+    assert size_weight(10.0, risk) == pytest.approx(0.10)
+    assert size_weight(100.0, risk) == 1.0
+    assert size_weight(250.0, risk) == 1.0
     assert size_weight(-1.0, risk) == 0.0
 
 

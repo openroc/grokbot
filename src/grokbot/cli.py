@@ -135,10 +135,46 @@ def cmd_book(args: argparse.Namespace) -> int:
     return 0
 
 
+def _news_digest(settings: Settings, session: Any):
+    """Collect the news digest once (empty when the intel feed is off).
+
+    Returns the aggregator and the collected items; the aggregator is needed
+    to select the items that are relevant for a symbol.
+    """
+    from .app import build_news_aggregator
+
+    aggregator = build_news_aggregator(settings, session)
+    if not settings.intel.enabled or not settings.intel.feeds:
+        return aggregator, []
+    try:
+        return aggregator, list(aggregator.collect())
+    except Exception as exc:  # noqa: BLE001 - news must never break the command
+        logger.warning("news collection failed: %s", exc)
+        return aggregator, []
+
+
+def _news_payload(aggregator: Any, items: list[Any], symbol: str, settings: Settings) -> list[dict[str, Any]]:
+    """Return the news items of ``symbol`` in the shape the model expects."""
+    if not items:
+        return []
+    relevant = aggregator.relevant(items, symbol)
+    return [
+        {
+            "title": item.title,
+            "source": item.source,
+            "url": item.url,
+            "published_at": item.published_at,
+            "score": round(item.score, 3),
+        }
+        for item in relevant[: settings.intel.max_items]
+    ]
+
+
 def cmd_decide(args: argparse.Namespace) -> int:
     """Ask the model for a single proposal and show the screened result."""
     from .clients.binance import BinanceClient
     from .decision import DecisionEngine, SnapshotBuilder
+    from .intel.sentiment import SentimentAggregator
     from .llm.grok import GrokClient
     from .models import Portfolio
 
@@ -147,12 +183,29 @@ def cmd_decide(args: argparse.Namespace) -> int:
     client = BinanceClient(settings.network.exchange_host, _session(settings))
     try:
         book = client.get_book(symbol, depth=settings.market_data.book_depth)
+        # The model can only reason about the market when the snapshot really
+        # carries it: candles (and therefore the indicators), news and the
+        # sentiment summary are collected here exactly like in the trading
+        # loop.  Without them the model answers "insufficient market data".
+        aggregator, news_items = _news_digest(settings, client.session)
+        sentiment = SentimentAggregator()
+        builder = SnapshotBuilder(
+            candles_provider=lambda s: client.get_klines(
+                s,
+                interval=settings.market_data.kline_interval,
+                limit=settings.market_data.kline_limit,
+            ),
+            news_provider=lambda s: _news_payload(aggregator, news_items, s, settings),
+            sentiment_provider=lambda s: sentiment.summarise(news_items, s)
+            if news_items
+            else {},
+            candle_limit=settings.market_data.kline_limit,
+        )
+        portfolio = Portfolio(cash=Decimal(str(settings.risk.bankroll)))
+        snapshot = builder.build(symbol, book, portfolio)
     finally:
         client.session.close()
 
-    portfolio = Portfolio(cash=Decimal(str(settings.risk.bankroll)))
-    builder = SnapshotBuilder(candle_limit=settings.market_data.kline_limit)
-    snapshot = builder.build(symbol, book, portfolio)
     engine = DecisionEngine(
         GrokClient(settings.grok, _grok_session(settings)),
         settings.risk,
@@ -167,6 +220,12 @@ def cmd_decide(args: argparse.Namespace) -> int:
             "latency_s": outcome.latency_s,
             "decision": outcome.decision.to_dict() if outcome.decision else None,
             "signal": outcome.signal.describe() if outcome.signal else None,
+            "context": {
+                "candles": len(snapshot.candles),
+                "indicators": sorted(snapshot.indicators),
+                "news": len(snapshot.news),
+                "sentiment": bool(snapshot.sentiment),
+            },
             "tokens": {
                 "prompt": outcome.prompt_tokens,
                 "completion": outcome.completion_tokens,

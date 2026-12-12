@@ -212,7 +212,11 @@ class BinanceClient:
         return self._public("/api/v3/exchangeInfo", params)
 
     def symbol_filters(self, symbol: str) -> dict[str, Decimal]:
-        """Return ``tick_size`` and ``step_size`` of ``symbol``.
+        """Return the trading filters of ``symbol``.
+
+        The returned mapping contains ``tick_size`` (price grid), ``step_size``
+        (quantity grid), ``min_qty``/``max_qty`` (``LOT_SIZE``) and
+        ``min_notional`` (``NOTIONAL`` / ``MIN_NOTIONAL``).
 
         Missing filters yield ``Decimal(0)``, which the caller treats as
         "unknown" and falls back to the configured defaults.
@@ -220,6 +224,9 @@ class BinanceClient:
         info = self.exchange_info(symbol)
         tick = Decimal(0)
         step = Decimal(0)
+        min_qty = Decimal(0)
+        max_qty = Decimal(0)
+        min_notional = Decimal(0)
         for entry in info.get("symbols", []) or []:
             if str(entry.get("symbol", "")).upper() != symbol.upper():
                 continue
@@ -229,7 +236,17 @@ class BinanceClient:
                     tick = _to_decimal(flt.get("tickSize") or 0)
                 elif kind == "LOT_SIZE":
                     step = _to_decimal(flt.get("stepSize") or 0)
-        return {"tick_size": tick, "step_size": step}
+                    min_qty = _to_decimal(flt.get("minQty") or 0)
+                    max_qty = _to_decimal(flt.get("maxQty") or 0)
+                elif kind in ("NOTIONAL", "MIN_NOTIONAL"):
+                    min_notional = _to_decimal(flt.get("minNotional") or 0)
+        return {
+            "tick_size": tick,
+            "step_size": step,
+            "min_qty": min_qty,
+            "max_qty": max_qty,
+            "min_notional": min_notional,
+        }
 
     # -- signed account data ----------------------------------------------
     def get_account(self) -> dict[str, Any]:
@@ -263,10 +280,13 @@ class BinanceClient:
         client_order_id: str = "",
         order_type: str = "GTC",
         time_in_force: str = "GTC",
-        reduce_only: bool = False,
     ) -> dict[str, Any]:
-        """Place a limit order and return the raw exchange payload."""
-        params: dict[str, Any] = {
+        """Place a limit order and return the raw exchange payload.
+
+        Binance spot has no reduce-only flag (that is a futures concept), so
+        no such parameter is sent: a closing order is a plain limit sell.
+        """
+        params: dict[str, str] = {
             "symbol": symbol.upper(),
             "side": side.upper(),
             "type": BINANCE_ORDER_TYPES.get(order_type.upper(), "LIMIT"),
@@ -276,8 +296,6 @@ class BinanceClient:
         }
         if client_order_id:
             params["newClientOrderId"] = client_order_id
-        if reduce_only:
-            params["reduceOnly"] = "true"
         return self._signed("POST", "/api/v3/order", params)
 
     def get_order(self, symbol: str, client_order_id: str = "") -> dict[str, Any]:

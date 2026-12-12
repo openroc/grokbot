@@ -26,6 +26,8 @@ from typing import Any, Iterable, Mapping, Sequence
 from ..config import RiskConfig
 from ..decision import DecisionEngine, SnapshotBuilder, screen_decision
 from ..llm.schema import DecisionError, TradingDecision
+from ..llm.schema import LEGACY_POSITION_KEY as LEGACY_POSITION_KEY
+from ..llm.schema import MAX_POSITION_PERCENT as MAX_POSITION_PERCENT
 from ..logging_setup import get_logger
 from ..models import MarketSnapshot, OrderBook, Portfolio
 from .base import Action, Signal, Strategy, StrategyContext
@@ -183,6 +185,39 @@ class RecordedDecisionStrategy(Strategy):
         return sum(len(queue) for queue in self._queues.values())
 
 
+def _normalize_position(payload: Mapping[str, Any]) -> dict[str, Any]:
+    """Bring a recorded payload onto the current percent contract.
+
+    Rows written before the percent contract stored ``suggested_position_pct``
+    as a *fraction* of the bankroll (the old schema capped it at ``1.0``).
+    They are converted here, so replaying them reproduces the position size
+    that was recorded instead of a hundred times smaller one.
+
+    A legacy value above ``1.0`` cannot come from the old schema, so it is
+    read as a percentage - that is how the percent contract interprets the
+    legacy key, and it keeps a row from either era from being inflated by
+    a hundred times on replay.
+    """
+    data = dict(payload)
+    if "position_percent" in data:
+        return data
+    legacy = data.get(LEGACY_POSITION_KEY)
+    if legacy is None:
+        return data
+    try:
+        value = float(legacy)
+    except (TypeError, ValueError):
+        return data
+    data.pop(LEGACY_POSITION_KEY, None)
+    if value <= 1.0:
+        # Old era: the value was a fraction of the bankroll.
+        data["position_percent"] = max(0.0, min(1.0, value)) * 100.0
+    else:
+        # Percent era: the value already is a percentage of the bankroll.
+        data["position_percent"] = min(MAX_POSITION_PERCENT, value)
+    return data
+
+
 def _decision_from_row(row: Mapping[str, Any]) -> TradingDecision | None:
     """Extract a :class:`TradingDecision` from an audit row (never raises)."""
     raw = row.get("raw_response")
@@ -197,13 +232,15 @@ def _decision_from_row(row: Mapping[str, Any]) -> TradingDecision | None:
     if payload is None:
         payload = {key: row.get(key) for key in ("action", "symbol") if row.get(key)}
         payload.setdefault("confidence", 0.0)
-        payload.setdefault("suggested_position_pct", 0.0)
+        payload.setdefault("position_percent", 0.0)
         payload.setdefault("stop_loss", None)
         payload.setdefault("take_profit", None)
         payload.setdefault("rationale", "")
         payload.setdefault("time_horizon", "")
+    if not isinstance(payload, Mapping):
+        return None
     try:
-        return TradingDecision.from_dict(payload)
+        return TradingDecision.from_dict(_normalize_position(payload))
     except DecisionError as exc:
         logger.warning("skipping unparsable recorded decision: %s", exc)
         return None

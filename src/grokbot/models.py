@@ -168,6 +168,11 @@ class Order:
     client_order_id: str = ""
     market_id: str = ""
     created_at: int = field(default_factory=now_ms)
+    #: Binance **spot** has no reduce-only flag (it is a futures concept), so
+    #: this flag is never sent to the venue.  It documents the intent of the
+    #: order locally; whether an order reduces a position is decided by
+    #: :meth:`grokbot.execution.engine.ExecutionEngine.execute` from the
+    #: portfolio, not by this field.
     reduce_only: bool = False
 
     def notional(self) -> Decimal:

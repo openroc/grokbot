@@ -67,6 +67,7 @@ FIELD_TYPES: dict[str, dict[str, Any]] = {
         "min_order_size": float, "max_order_size": float, "stop_loss_pct": float,
         "max_book_participation": float, "max_leverage": float, "require_stop_loss": bool,
         "min_confidence": float, "cooldown_after_stop_s": float, "size_quantum": float,
+        "min_order_notional": float,
     },
     "ExecutionConfig": {
         "order_timeout_s": float, "cancel_on_timeout": bool, "max_attempts": int,
@@ -189,9 +190,12 @@ class RiskConfig:
     max_orders_per_day: int = 200
     max_open_orders: int = 8
     max_price_deviation: float = 0.05
-    min_order_size: float = 0.001
+    min_order_size: float = 0.00001
     max_order_size: float = 5.0
-    size_quantum: float = 0.001
+    size_quantum: float = 0.00001
+    #: Floor for the order notional (quote asset, e.g. USDT).  ``0`` disables
+    #: the check; the minimum the exchange accepts is always enforced.
+    min_order_notional: float = 5.0
     stop_loss_pct: float = 0.02
     max_book_participation: float = 0.25
     max_leverage: float = 1.0
@@ -228,6 +232,8 @@ class RiskConfig:
             raise ConfigError("risk.size_quantum must be > 0")
         if self.size_quantum > self.min_order_size:
             raise ConfigError("risk.size_quantum must not exceed min_order_size")
+        if self.min_order_notional < 0:
+            raise ConfigError("risk.min_order_notional must be >= 0")
         if not 0 < self.max_price_deviation <= 1:
             raise ConfigError("risk.max_price_deviation must be in (0, 1]")
         if not 0 < self.stop_loss_pct <= 1:
@@ -288,7 +294,7 @@ class GrokConfig:
     max_tokens: int = 1024
     timeout_s: float = 30.0
     max_tool_rounds: int = 3
-    daily_token_budget: int = 500_000
+    daily_token_budget: int = 2_000_000
     enable_live_search: bool = False
     conversation_id: str = ""
     system_prompt: str = ""
@@ -325,7 +331,7 @@ class TriggerConfig:
     """When the decision engine is allowed to run."""
 
     enabled: bool = True
-    interval_s: float = 300.0
+    interval_s: float = 900.0
     event_price_move_pct: float = 0.03
     event_atr_spike: float = 2.5
     event_news: bool = True
@@ -348,7 +354,7 @@ class TriggerConfig:
 class IntelConfig:
     """News / social sentiment ingestion."""
 
-    enabled: bool = False
+    enabled: bool = True
     feeds: list[str] = field(default_factory=list)
     lookback_minutes: int = 120
     max_items: int = 20

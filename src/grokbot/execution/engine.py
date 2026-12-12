@@ -116,8 +116,18 @@ class ExecutionEngine:
             self.risk.portfolio.position(signal.token_id).last_mark = book.mid
 
         # Guards (kill switch, duplicates, price band, size).
+        # A sell that shrinks an existing long (or a buy that covers a short)
+        # is a de-risking trade.  The opening-policy floors (configured
+        # minimum size / notional, per-order size cap) must not stop it,
+        # otherwise a small position could never be flattened by its
+        # protective exit.  The venue's own limits still apply.
+        position = self.risk.portfolio.positions.get(order.token_id)
+        position_size = position.size if position is not None else Decimal(0)
+        reducing = (order.side is Side.SELL and position_size > 0) or (
+            order.side is Side.BUY and position_size < 0
+        )
         try:
-            self.guards.validate(order, reference_price=reference)
+            self.guards.validate(order, reference_price=reference, reducing=reducing)
         except RiskViolation as exc:
             self.stats["blocked"] += 1
             logger.warning("order blocked by guard [%s]: %s", exc.rule, exc)
@@ -316,11 +326,13 @@ class ExecutionEngine:
                 depth=_visible_depth(book, side),
             )
 
-        # The size precision is defined by ``risk.size_quantum`` alone (and by
-        # the exchange filters).  Rounding to two decimals here would turn a
-        # valid BTC size of 0.003 into 0.00 and make the order unsendable.
-        if self.risk.config.size_quantum:
-            quantum = Decimal(str(self.risk.config.size_quantum))
+        # The size precision is defined by the exchange filters (falling back
+        # to ``risk.size_quantum``) alone.  Rounding to two decimals here would
+        # turn a valid BTC size of 0.003 into 0.00 and make the order
+        # unsendable, and re-quantizing with a *different* grid than the risk
+        # layer used would drop the size a second time.
+        quantum = self.risk.step_size_for(signal.token_id)
+        if quantum > 0:
             size = (size / quantum).to_integral_value(rounding="ROUND_DOWN") * quantum
         order = Order(
             token_id=signal.token_id,

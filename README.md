@@ -176,17 +176,30 @@ market poll → trigger gate → Grok proposal → deterministic screen → risk
    `POST /v1/chat/completions` with `response_format=json_schema` to force structured
    output. **Any failure (timeout, HTTP error, invalid JSON, exhausted budget) degrades
    to HOLD and never blocks the main loop.** The timeout is a hard timeout enforced on a
-   separate thread (30 s by default).
+   separate thread (30 s by default). The model is given the market context it needs to
+   judge the market — the candles, the derived indicators, the relevant news items and
+   the sentiment summary — in every path (`grokbot decide`, `paper` and `live`). In the
+   trading paths the model may additionally pull extra market data through read-only
+   tools. A single decision may span several model rounds, and the reported token usage
+   is the sum over **all** rounds.
 3. **Deterministic screen** (`decision.py::screen_decision`): the symbol must match,
    confidence must be ≥ `min_confidence`, a directional action must carry a stop loss,
    the stop loss must sit on the correct side of the price, the take profit must be
-   reachable in the trade direction, and the proposed position percentage is used
-   directly as a fraction of the bankroll. Any failed check → HOLD with a named
-   rejection reason.
+   reachable in the trade direction, and the proposed position size is converted from the
+   model's `position_percent` (a **percentage** of the bankroll — `3` means 3%) into a
+   fraction exactly once, in `decision.py::size_weight`. Any failed check → HOLD with a
+   named rejection reason.
+   The model's `confidence` is a fraction (`0.62` = 62%); because the gateway does not
+   enforce the JSON schema, a percentage answer (`45`) is accepted and converted once at
+   the parsing boundary (`llm/schema.py::_parse_confidence`), so a valid proposal is never
+   dropped over a unit mismatch.
 4. **Risk gateway** (`risk/`): portfolio-level limits (daily loss, drawdown, total
    exposure, per-market exposure, order frequency) plus pre-order guards (kill switch,
    open-order count, duplicate window, absolute price band, tick alignment, quantity
-   bounds) and a gross-notional leverage check. Both layers fail closed.
+   bounds) and a gross-notional leverage check. Both layers fail closed. Order sizes are
+   quantised with the **exchange step size** (falling back to `risk.size_quantum`), and the
+   effective minimum order is the stricter of the configured limit and the exchange's own
+   `minQty` / `MIN_NOTIONAL` filters.
 5. **Execution** (`execution/`): a stable `client_order_id` makes retries idempotent;
    only transient errors are retried; consecutive failures trip the kill switch.
    Fill collection is non-blocking — resting orders are polled on later cycles and
@@ -207,10 +220,10 @@ market poll → trigger gate → Grok proposal → deterministic screen → risk
 
 | Command | Purpose |
 | --- | --- |
-| `grokbot doctor [--offline]` | Self-check of config, risk limits, API key, kill switch and connectivity |
+| `grokbot doctor [--offline]` | Self-check of config, risk limits, exchange size filters, token budget, news/sources, API key, kill switch and connectivity |
 | `grokbot symbols [--symbol X]` | List tradable pairs and their tick size |
 | `grokbot book --symbol BTCUSDT` | Print the order book (mid, spread, imbalance, top 10 levels) |
-| `grokbot decide --symbol BTCUSDT` | Ask the model for a proposal and show the screening result and token usage |
+| `grokbot decide --symbol BTCUSDT` | Ask the model for a proposal (with the full market context) and show the screening result and token usage |
 | `grokbot simulate --scenario S --seed N --steps N` | Reproducible synthetic simulation |
 | `grokbot backtest --db <sqlite>` | Replay recorded market data |
 | `grokbot replay [--decisions f.json] [--db f.sqlite]` | Replay **recorded model decisions**, consuming no tokens |
@@ -256,13 +269,15 @@ See [`docs/TESTING.md`](docs/TESTING.md).
 
 ## Status and known limitations
 
-- **Verification was performed offline.** The machine that built this system cannot
-  reach `api.x.ai` or `api.binance.com`, so **real connectivity and end-to-end `paper` /
-  `live` runs are unverified**. Every path that touches an external dependency is
-  covered by unit tests with fake transports / fake sessions, and the simulation
-  results come from in-process synthetic market data. Before risking real money, run
-  `grokbot doctor`, `grokbot paper` and `grokbot simulate` on a host with connectivity
-  and check the numbers yourself.
+- **End-to-end runs are partially verified.** Market data and paper-trading loops were
+  exercised against the live exchange, and the model was reached through an
+  OpenAI-compatible gateway. The official `api.x.ai` endpoint was **not** used, and
+  **real order execution against the exchange (fills, cancels, partial fills) is still
+  unverified** — no live order has been placed. Every path that touches an external
+  dependency is additionally covered by unit tests with fake transports / fake
+  sessions, and the simulation results come from in-process synthetic market data.
+  Before risking real money, run `grokbot doctor`, `grokbot paper` and `grokbot simulate`
+  on a host with connectivity and check the numbers yourself.
 - **The model only advises.** Position sizing, leverage, circuit breakers and rate
   limits all live in deterministic code and cannot be bypassed by the model. The
   confidence reported by the model is merely one extra filter threshold.
@@ -270,6 +285,33 @@ See [`docs/TESTING.md`](docs/TESTING.md).
   total exposure, a 3% daily-loss circuit breaker, a 10% drawdown circuit breaker,
   mandatory stop losses and a minimum confidence of 0.55.
 - **Spot only, no leverage**: `max_leverage` defaults to 1.0.
+- **The minimum order is expressed as a notional, not as a base-asset quantity.**
+  `risk.min_order_size` and `risk.size_quantum` are set to `0.00001` (the exchange's own
+  `stepSize` level), and the real floor is `risk.min_order_notional` (5 USDT, ~0.5% of a
+  1000 USDT bankroll) together with the exchange's own `minQty` / `MIN_NOTIONAL` filters —
+  the stricter of the configured and the exchange limit applies. A 1%-risk BTC proposal
+  (~10 USDT) is therefore tradeable, whereas a base-asset floor of 0.001 BTC would have
+  required ~48 USDT (~4.8% of the bankroll) and rejected it.
+- **The local minimums guard entries, not exits.** An order that reduces an existing
+  position (a protective exit or a partial close) is exempt from the configured
+  minimum size, minimum notional, per-order size cap and the cap on simultaneous
+  orders — so a position can always be flattened, mirroring the circuit breakers,
+  which also let de-risking trades through. A repeated exit is suppressed only
+  while the earlier identical order is still live. The exchange's own `minQty` /
+  `MIN_NOTIONAL` filters still apply to exits and cannot be waived locally; a
+  position that has fallen below the venue's minimum is reported as
+  `min_order_notional` with a critical alert instead of being silently dropped.
+- **`grok.daily_token_budget` is sized against the evaluation frequency.** At the observed
+  ~10.6k tokens per decision, `daily_token_budget=2000000` with `triggers.interval_s=900`
+  (roughly 8 evaluations/hour for two symbols, ~80k tokens/hour) covers about one working
+  day of continuous evaluation. The run status returned by `grokbot paper` / `grokbot live`
+  reports `llm_tokens`, `llm_token_budget` and `llm_tokens_remaining`, the
+  `grokbot doctor` `token-budget` check shows the configured budget, a warning
+  is raised below 20%, and the run degrades to HOLD once the budget is exhausted.
+- **News and sentiment are enabled but no feeds are configured yet.** With `intel.enabled=true`
+  and an empty `intel.feeds` list the model still sees no news and no sentiment at all;
+  `grokbot doctor` reports this explicitly under the `intel` check. Feed URLs are the only
+  missing piece — add them to `intel.feeds` in `config/config.yaml` to switch them on.
 - **Three open details in section 9 of the PRD** (target market/instruments, trading
   style and timeframe, technology stack and interaction model) are currently
   implemented against these default assumptions: **cryptocurrency (Binance spot) +

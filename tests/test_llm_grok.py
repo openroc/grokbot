@@ -13,7 +13,7 @@ DECISION = {
     "action": "BUY",
     "symbol": "BTCUSDT",
     "confidence": 0.75,
-    "suggested_position_pct": 0.05,
+    "position_percent": 5.0,
     "stop_loss": 59000.0,
     "take_profit": 65000.0,
     "rationale": "momentum",
@@ -74,7 +74,7 @@ def test_decide_with_malformed_json_is_degraded(api_key_env):
 
 
 def test_decide_with_invalid_fields_is_degraded(api_key_env):
-    client = _client([_payload(json.dumps({**DECISION, "confidence": 3.0}))])
+    client = _client([_payload(json.dumps({**DECISION, "confidence": 150.0}))])
     result = client.decide(DecisionRequest(symbol="BTCUSDT", context={}))
 
     assert result.degraded is True

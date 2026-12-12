@@ -69,9 +69,33 @@ class RiskManager:
         self._day_key: str | None = None
         self.violations: list[dict[str, Any]] = []
         self.blocks: list[dict[str, Any]] = []
+        #: Quantity grid per symbol as reported by the exchange (``LOT_SIZE``).
+        #: When a symbol is unknown the configured ``risk.size_quantum`` is
+        #: used instead.
+        self.step_sizes: dict[str, Decimal] = {}
         # Capture the opening equity of the trading day right away, so that a
         # loss that happens before the first check is still measured correctly.
         self._roll_day()
+
+    # -- exchange filters ---------------------------------------------------
+    def set_step_size(self, token_id: str, step: Decimal) -> None:
+        """Remember the quantity grid of ``token_id`` reported by the exchange."""
+        if step > 0:
+            self.step_sizes[token_id] = step
+
+    def step_size_for(self, token_id: str | None) -> Decimal:
+        """Return the quantity grid to use for ``token_id``.
+
+        The exchange grid wins over the configured ``risk.size_quantum``: a
+        grid that is coarser than the exchange allows would round a valid
+        position away (and a grid that is finer than the configured fallback
+        only makes the order more precise, never invalid).
+        """
+        if token_id:
+            step = self.step_sizes.get(token_id)
+            if step is not None and step > 0:
+                return step
+        return Decimal(str(self.config.size_quantum))
 
     # -- equity tracking ----------------------------------------------------
     def _roll_day(self) -> None:
@@ -323,7 +347,7 @@ class RiskManager:
             spendable = max(ZERO, self.portfolio.cash - reserve)
             shares = min(shares, spendable / price)
 
-        return _quantize_size(shares, self.config.size_quantum)
+        return _quantize_size(shares, self.step_size_for(token_id))
 
     # -- limit checks -------------------------------------------------------
     def check_limits(self, *, reducing: bool = False) -> None:
@@ -525,8 +549,8 @@ class RiskManager:
         return signals
 
 
-def _quantize_size(shares: Decimal, quantum: float = 0.01) -> Decimal:
-    """Round a size down to the configured quantum (never rounds up)."""
+def _quantize_size(shares: Decimal, quantum: Decimal | float = 0.01) -> Decimal:
+    """Round a size down to the given quantum (never rounds up)."""
     if shares <= 0:
         return ZERO
     step = Decimal(str(quantum))

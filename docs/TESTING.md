@@ -9,12 +9,12 @@
 
 | 已验证 | 未验证 |
 | --- | --- |
-| 363 个单元测试全部通过 | **与 `api.x.ai` 官方端点的真实连通性** |
+| 424 个单元测试全部通过 | **与 `api.x.ai` 官方端点的真实连通性**（当前走 OpenAI 兼容网关） |
 | 4 个合成场景仿真可复现 | **真实交易所的成交、撤单、部分成交行为** |
-| 相同种子产生逐字节一致的输出 | **`paper` / `live` 端到端运行** |
+| 相同种子产生逐字节一致的输出 | **`live` 端到端真实下单**（`paper` 已跑通，未真实下单） |
 | 外部依赖路径由假 transport / 假 session 覆盖 | 真实 API key 下的模型输出质量 |
 | CLI 各子命令的离线冒烟 | |
-| **经 SOCKS5 代理与 `api.binance.com` 的真实连通性**（`grokbot doctor`） | |
+| **与 `api.binance.com` 的真实连通性**（`grokbot doctor`，直连） | |
 | **经 OpenAI 兼容网关的真实模型调用**（`grokbot decide`） | |
 
 测试套件本身**完全离线**：外部依赖路径都用假 transport / 假 session 覆盖，
@@ -33,10 +33,10 @@
 python -m pytest -q
 ```
 
-当前 **363 个用例**全部通过（约 6 秒）。
+当前 **424 个用例**全部通过（约 6 秒）。
 
 ```
-363 passed in 6.16s
+424 passed
 ```
 
 > **不装包也能跑**：`pyproject.toml` 里 `pythonpath = ["src"]`，pytest 会自己把
@@ -95,6 +95,10 @@ python -m pytest --cov=grokbot --cov-report=term-missing
 | `tests/test_fix_llm_http.py` | 凭据脱敏、熔断按 host、只读工具拦截、新闻去重、情绪摘要 |
 | `tests/test_fix_monitoring_models.py` | 告警去重、持仓市值回退 |
 | `tests/test_proxy_env.py` | `.env` 加载与优先级、代理解析、doctor 走代理、强制思考模型的 JSON 解析、网关兼容的 JSON Schema |
+| `tests/test_fix_context_sizing.py` | CLI 决定路径带 candles/indicators/news/sentiment 上下文，情绪为空时返回空字典 |
+| `tests/test_fix_position_percent.py` | 仓位字段的百分比契约（`3` = 3%）、旧字段名兼容、旧审计行回放保值 |
+| `tests/test_fix_confidence_percent.py` | 置信度的百分比容忍（`45` → `0.45`）、越界拒绝、审计回放保值 |
+| `tests/test_fix_min_order_notional.py` | 名义金额口径的下限（配置值与交易所值取更严者）、减仓/平仓豁免本地开仓下限、交易所下限对减仓仍然生效 |
 
 ### 关键测试点
 
@@ -273,8 +277,8 @@ pytest 会自动发现 `tests/test_*.py`。
 
 | 缺口 | 影响 |
 | --- | --- |
-| 真实 xAI / Binance 连通性 | 无法证明生产环境的网络、鉴权、限流行为正确 |
-| `paper` / `live` 端到端 | 无法证明真实下单、撤单、部分成交在交易所侧的行为正确 |
+| 真实 xAI / Binance 连通性 | `api.binance.com` 与 OpenAI 兼容网关已实测可达；官方 `api.x.ai` 端点未使用，无法证明其鉴权与限流行为 |
+| `paper` / `live` 端到端 | `paper` 已跑通（实时行情 + 真实模型调用）；**未真实下单**，无法证明成交、撤单、部分成交在交易所侧的行为正确 |
 | 模型输出质量 | 单测只验证「格式对不对」，不验证「判断好不好」 |
 | 人工审批门控 | 未实现，无从测起 |
 | 撤单重挂（reprice） | 未实现 |
@@ -294,8 +298,8 @@ python scripts/verify.py
 
 | 解释器 | 结果 |
 | --- | --- |
-| CPython 3.12.13 | **363 passed**，`scripts/verify.py` 退出码 `0`，仿真输出 SHA-256 前缀 `03a00ce0fca54d71` |
-| CPython 3.11.15 | **363 passed in 6.16s**，`scripts/verify.py` 退出码 `0`，仿真输出 SHA-256 前缀 `0b5f03cf4e45961c` |
+| CPython 3.11.15（本轮实测） | **424 passed**，`scripts/verify.py` 退出码 `0`，仿真输出 SHA-256 前缀 `0c6df5c0cbb9f7b8` |
+| CPython 3.12.13（上一轮基线，未在本轮重跑） | **363 passed**，`scripts/verify.py` 退出码 `0`，仿真输出 SHA-256 前缀 `03a00ce0fca54d71` |
 
 两个版本的 `metrics` 与 `risk_blocks` 数值完全一致（见第 3 节的说明）。
 `artifacts/test_report.md` 里记录了每次运行的环境、Python 版本、

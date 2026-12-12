@@ -325,9 +325,13 @@ def main(argv: list[str] | None = None) -> int:
         "simulations": sims,
         "determinism": det,
         "notes": [
-            "This machine has no outbound internet access to api.x.ai / api.binance.com, "
-            "so live API calls and live paper trading could not be executed here; every live "
-            "code path is covered by mocked-transport unit tests.",
+            "The unit-test suite itself is fully offline: every code path that touches an "
+            "external dependency is covered by mocked-transport / mocked-session tests, and "
+            "the simulations below use synthetic market data generated in-process.",
+            "Live connectivity was checked separately and is NOT part of this run: "
+            "`grokbot doctor` reached api.binance.com and `grokbot decide` reached the model "
+            "through an OpenAI-compatible gateway. The official api.x.ai endpoint and real "
+            "exchange order execution (fills, cancels, partial fills) remain unverified.",
             "All simulations above use synthetic market data generated in-process and are "
             "fully reproducible from the recorded seed.",
             "The simulation SHA-256 is stable within one Python version. It differs "

@@ -59,7 +59,6 @@ class LiveBroker(Broker):
                 price=order.price,
                 client_order_id=order.client_order_id,
                 order_type=order.order_type.value,
-                reduce_only=order.reduce_only,
             )
         except AuthError:
             raise

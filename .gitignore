@@ -38,6 +38,9 @@ htmlcov/
 .mypy_cache/
 .ruff_cache/
 
+# Temporary command output captured during a session
+.*.out.txt
+
 # Editors / OS
 .idea/
 .vscode/

@@ -343,3 +343,40 @@ $env:PYTHONPATH="$w\src"
 3. **然后修 H4 / H5**（kill switch 的 fail-closed 与原子写、token 预算的跨日重置与告警）——这两条决定"机器人停下来"这件事本身是否可靠。
 4. **H6 / H7 / H8** 分别是泄密、崩溃、功能恒空，需要在首次真实运行前修复。
 5. Medium 与 Low 可以在第二轮迭代处理；其中 **M8（`stop_loss_pct` 未接线）** 建议与回测口径修正（M9）一并处理，否则回测结论对实盘没有参考价值。
+
+---
+
+# 修复状态（2026-12-12 更新）
+
+本文档记录的是 **2026-12-10 的审查结论**，行号与代码片段均为当时的快照。
+
+- **28 条缺陷已逐条修复**，回归用例分布在 `tests/test_regressions.py`（27 条核心行为）、
+  `tests/test_fix_*.py`、`tests/test_simulation.py` 等文件中；当前 `scripts/verify.py`
+  全量通过（424 个用例，退出码 0）。
+  > 本轮没有重新逐条复现原始复现步骤；该结论来自代码改动本身与上述回归用例。
+- 随后在**真实联网运行**（`grokbot paper`）中又暴露了两个此前未发现的
+  **模型字段单位契约缺陷**，同样已修复并加回归用例：
+
+| 缺陷 | 触发 | 影响 | 修复 | 回归用例 |
+| --- | --- | --- | --- | --- |
+| 仓位字段单位歧义 | 模型答 `suggested_position_pct: 3.0`（意为 3%），旧 Schema 要求 `[0,1]` 分数 | 有效 BUY 提议被判非法 → 静默降级为 `DEGRADED` | wire key 改为 `position_percent`（0–100，恒按百分比），换算只在 `decision.size_weight()` 一处发生；旧 key 仍按百分比接受并记 WARNING；旧审计行在 `strategy/grok_strategy._normalize_position` 显式换算（旧值 `≤1` 按分数、`>1` 按百分比，两个时代的行都不会被放大 100 倍） | `tests/test_fix_position_percent.py` |
+| 置信度单位歧义 | 模型答 `confidence: 45`（意为 45%），旧 Schema 要求 `[0,1]` 分数 | 同上，提议被丢弃 | `llm/schema.py::_parse_confidence` 接受 `0–100`：`≤1` 按分数、`>1` 按百分比换算并记 WARNING；`TradingDecision.confidence` 内部仍是 0–1 分数 | `tests/test_fix_confidence_percent.py` |
+
+> 两个缺陷的共同根因：**网关（oneapi → MiniMax）不强制执行 JSON Schema 的取值范围**，
+> 因此单位契约必须由本地的解析边界兜底，不能依赖服务端校验。
+
+- 再之后按用户拍板的**名义金额口径**调整了下单下限，并修掉了由此暴露的一个真实缺陷：
+
+| 变更 | 内容 | 回归用例 |
+| --- | --- | --- |
+| 下限换口径 | `risk.min_order_size` / `size_quantum` 从 `0.001`（≈48 USDT ≈ 本金 4.8%）压到 `0.00001`（交易所 `stepSize` 级别），真正的下限由 `risk.min_order_notional: 5.0`（计价货币）与交易所 `NOTIONAL` 取更严者 | `tests/test_fix_min_order_notional.py` |
+| 减仓豁免（缺陷修复） | 名义下限一度拦死了保护性平仓：名义额 3.70 USDT 的仓位止损平不掉。现在 `GuardSet.check_size()` 对**减仓 / 平仓单**豁免本地的 `min_order_size` / `min_order_notional` / `max_order_size`；`max_open_orders` 同样豁免，重复单只在「同样的单还挂着」时才拦。交易所自己的 `minQty` / `NOTIONAL` 仍然生效（现货 dust 卖不掉是交易所规则，本地无法豁免） | `tests/test_fix_min_order_notional.py`、`tests/test_fix_reducing_orders.py`、`tests/test_regressions.py::test_successful_stop_loss_exit_sets_a_cooldown` |
+| 现货 reduce-only 清理 | 客户端把 `reduceOnly` 下发给 `POST /api/v3/order`，但 Binance 现货接口没有这个参数（官方 REST 文档全文 0 次出现） | 潜在参数错误 | 删除客户端的 `reduce_only` 参数与转发逻辑；`Order.reduce_only` 保留为本地意图标记，不参与下单 | `tests/test_binance.py` |
+
+- 最后由用户拍板的两项**参数取舍**（不是缺陷，是取舍）：
+
+| 参数 | 原值 | 新值 | 理由 |
+| --- | --- | --- | --- |
+| `grok.daily_token_budget` | `500000` | `2000000` | 实测约 1 万 token/决策，旧值约 2.1 小时就耗尽，评测会整体降级为 HOLD |
+| `triggers.interval_s` | `300.0` | `900.0` | 2 个标的约 8 次/小时 ≈ 80k token/小时，配合新预算可覆盖约一个工作日 |
+| `intel.enabled` | `false` | `true` | 开关打开；`intel.feeds` 仍为空，因此模型当前**仍然看不到任何新闻与情绪**，`grokbot doctor` 与状态里的 `intel_feeds=0` 会明确提示 |

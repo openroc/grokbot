@@ -16,7 +16,7 @@ def recorded(symbol: str = "BTCUSDT", **overrides) -> dict:
         "action": "BUY",
         "symbol": symbol,
         "confidence": 0.8,
-        "suggested_position_pct": 0.1,
+        "position_percent": 10.0,
         "stop_loss": 39.0,
         "take_profit": 48.0,
         "rationale": "breakout",

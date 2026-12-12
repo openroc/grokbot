@@ -10,7 +10,7 @@ from __future__ import annotations
 import json
 import os
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, Callable, Mapping
 
 from ..config import GrokConfig
@@ -405,6 +405,14 @@ class GrokClient:
             decision = TradingDecision.from_dict(payload)
         except DecisionError as exc:
             self._stats["errors"] += 1
+            # The payload was valid JSON but violated the schema (unknown
+            # action, confidence out of range, ...).  Log the reason so a
+            # degraded decision is diagnosable instead of silent.
+            logger.warning(
+                "grok decision degraded (schema): %s | raw=%s",
+                exc,
+                result.content[:400],
+            )
             return DecisionResult(
                 decision=None,
                 raw=result.raw,
@@ -447,7 +455,10 @@ class GrokClient:
                 request of the loop.
 
         Returns:
-            The final :class:`ChatResult`.
+            The final :class:`ChatResult`.  Its ``prompt_tokens`` and
+            ``completion_tokens`` are the *sums over every round of the loop*
+            (including the initial request), so that the usage of one
+            decision can be compared with the accumulated client statistics.
         """
         rounds = self.config.max_tool_rounds if max_rounds is None else max_rounds
         conversation = list(messages)
@@ -455,6 +466,8 @@ class GrokClient:
             result = initial
         else:
             result = self.chat(conversation, tools=tools, response_format=response_format)
+        prompt_tokens = result.prompt_tokens
+        completion_tokens = result.completion_tokens
         for _ in range(max(0, rounds)):
             message = self._extract_message(result.raw)
             calls = message.get("tool_calls") or []
@@ -493,6 +506,14 @@ class GrokClient:
                     }
                 )
             result = self.chat(conversation, tools=tools, response_format=response_format)
+            prompt_tokens += result.prompt_tokens
+            completion_tokens += result.completion_tokens
+        if prompt_tokens != result.prompt_tokens or completion_tokens != result.completion_tokens:
+            result = replace(
+                result,
+                prompt_tokens=prompt_tokens,
+                completion_tokens=completion_tokens,
+            )
         return result
 
     # -- sentiment ---------------------------------------------------------
