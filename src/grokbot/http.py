@@ -180,7 +180,6 @@ class Response:
 
 class ResilientSession:
     """HTTP client with retries, rate limiting and a circuit breaker."""
-
     def __init__(
         self,
         *,
@@ -366,6 +365,34 @@ class ResilientSession:
         self.session.close()
 
 
+def build_session(settings: "Any", *, proxy: str | None = None) -> ResilientSession:
+    """Create a :class:`ResilientSession` from the network settings.
+
+    Args:
+        settings: A :class:`grokbot.config.Settings` instance.
+        proxy: Proxy override.  ``None`` inherits ``settings.network.proxy``;
+            an empty string explicitly disables the proxy.
+
+    Returns:
+        A configured session.
+    """
+    from .config import resolve_proxy
+
+    network = settings.network
+    resolved = resolve_proxy(network.proxy if proxy is None else proxy)
+    return ResilientSession(
+        timeout_s=network.request_timeout_s,
+        max_retries=network.max_retries,
+        backoff_base_s=network.backoff_base_s,
+        backoff_max_s=network.backoff_max_s,
+        rate_limit_per_s=network.rate_limit_per_s,
+        circuit_failure_threshold=network.circuit_failure_threshold,
+        circuit_reset_s=network.circuit_reset_s,
+        proxy=resolved,
+        user_agent=network.user_agent,
+    )
+
+
 __all__ = [
     "ResilientSession",
     "Response",
@@ -373,4 +400,5 @@ __all__ = [
     "CircuitBreaker",
     "RETRYABLE_STATUS",
     "redact_url",
+    "build_session",
 ]

@@ -18,7 +18,13 @@ from ..errors import ApiError, AuthError, GrokBotError, TransportError
 from ..http import ResilientSession
 from ..logging_setup import get_logger
 from .prompts import DEFAULT_SYSTEM_PROMPT, MAX_NEWS, build_messages, build_system_prompt
-from .schema import DecisionError, TradingDecision, build_response_format, estimate_tokens
+from .schema import (
+    DecisionError,
+    TradingDecision,
+    build_response_format,
+    estimate_tokens,
+    extract_json_object,
+)
 
 logger = get_logger("llm")
 
@@ -367,8 +373,8 @@ class GrokClient:
         # Tool calls still pending mean the model never produced a decision.
         pending_tool_calls = bool(result.tool_calls)
         try:
-            payload = json.loads(result.content)
-        except (TypeError, ValueError) as exc:
+            payload = extract_json_object(result.content)
+        except (TypeError, ValueError, DecisionError) as exc:
             self._stats["errors"] += 1
             if pending_tool_calls:
                 error = f"tool calls not completed: {exc}"
@@ -524,7 +530,7 @@ class GrokClient:
                 {"role": "user", "content": f"Symbol: {symbol}\nNews items:\n{digest}"},
             ]
             result = self.chat(messages, timeout_s=self.config.timeout_s)
-            payload = json.loads(result.content)
+            payload = extract_json_object(result.content)
             if not isinstance(payload, dict):
                 return None
             label = str(payload.get("label") or "neutral").strip().lower()

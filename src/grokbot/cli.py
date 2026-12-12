@@ -49,19 +49,17 @@ def _settings(args: argparse.Namespace) -> Settings:
 
 
 def _session(settings: Settings):
-    from .http import ResilientSession
+    from .http import build_session
 
-    return ResilientSession(
-        timeout_s=settings.network.request_timeout_s,
-        max_retries=settings.network.max_retries,
-        backoff_base_s=settings.network.backoff_base_s,
-        backoff_max_s=settings.network.backoff_max_s,
-        rate_limit_per_s=settings.network.rate_limit_per_s,
-        circuit_failure_threshold=settings.network.circuit_failure_threshold,
-        circuit_reset_s=settings.network.circuit_reset_s,
-        proxy=settings.network.proxy,
-        user_agent=settings.network.user_agent,
-    )
+    return build_session(settings)
+
+
+def _grok_session(settings: Settings):
+    """Session for model calls: ``grok.proxy`` may differ from ``network.proxy``."""
+    from .http import build_session
+
+    raw = settings.grok.proxy if settings.grok.proxy else settings.network.proxy
+    return build_session(settings, proxy=raw)
 
 
 # -- commands ---------------------------------------------------------------
@@ -155,7 +153,11 @@ def cmd_decide(args: argparse.Namespace) -> int:
     portfolio = Portfolio(cash=Decimal(str(settings.risk.bankroll)))
     builder = SnapshotBuilder(candle_limit=settings.market_data.kline_limit)
     snapshot = builder.build(symbol, book, portfolio)
-    engine = DecisionEngine(GrokClient(settings.grok), settings.risk, timeout_s=settings.grok.timeout_s)
+    engine = DecisionEngine(
+        GrokClient(settings.grok, _grok_session(settings)),
+        settings.risk,
+        timeout_s=settings.grok.timeout_s,
+    )
     outcome = engine.decide(symbol, snapshot, portfolio)
     _print_json(
         {

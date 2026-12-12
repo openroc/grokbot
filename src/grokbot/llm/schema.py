@@ -6,6 +6,8 @@ rules that turn a raw model response into a :class:`TradingDecision`.
 """
 from __future__ import annotations
 
+import json
+import re
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, Mapping
@@ -14,6 +16,11 @@ from ..errors import GrokBotError
 
 #: Number of characters that roughly equals one token (rough heuristic).
 CHARS_PER_TOKEN = 4
+
+#: Reasoning blocks emitted by thinking models (MiniMax, DeepSeek-R1, ...).
+_THINK_BLOCK = re.compile(r"<think>.*?</think>", re.IGNORECASE | re.DOTALL)
+#: Markdown code fences around a JSON payload.
+_CODE_FENCE = re.compile(r"^```[a-zA-Z0-9_-]*\s*|\s*```$")
 
 
 class DecisionError(GrokBotError):
@@ -173,13 +180,14 @@ DECISION_JSON_SCHEMA: dict[str, Any] = {
             "description": "Suggested position size as a fraction of the bankroll.",
         },
         "stop_loss": {
-            "type": ["number", "null"],
-            "exclusiveMinimum": 0,
+            # ``anyOf`` instead of ``"type": ["number", "null"]``: several
+            # OpenAI-compatible gateways (oneapi -> MiniMax) reject a union
+            # ``type`` array but accept ``anyOf``.
+            "anyOf": [{"type": "number", "exclusiveMinimum": 0}, {"type": "null"}],
             "description": "Stop-loss price; required for BUY/SELL/CLOSE.",
         },
         "take_profit": {
-            "type": ["number", "null"],
-            "exclusiveMinimum": 0,
+            "anyOf": [{"type": "number", "exclusiveMinimum": 0}, {"type": "null"}],
             "description": "Take-profit price; may be null.",
         },
         "rationale": {"type": "string", "description": "Short explanation of the proposal."},
@@ -205,6 +213,93 @@ def estimate_tokens(text: str) -> int:
     return max(1, len(text) // CHARS_PER_TOKEN)
 
 
+def strip_reasoning(text: str) -> str:
+    """Remove reasoning blocks from a model response.
+
+    Thinking models (MiniMax, DeepSeek-R1, ...) may return their chain of
+    thought inline, wrapped in ``<think>...</think>``, before the actual
+    answer.  The reasoning is not part of the JSON payload and must not be
+    parsed as such.
+
+    Args:
+        text: Raw assistant content.
+
+    Returns:
+        The content without reasoning blocks.
+    """
+    if not text:
+        return ""
+    cleaned = _THINK_BLOCK.sub("", text)
+    if re.search(r"<think>", cleaned, re.IGNORECASE):
+        # Unterminated block: the model was cut off.  Keep the answer that
+        # came before the reasoning started and drop the fragment.
+        cut = re.search(r"<think>", cleaned, re.IGNORECASE)
+        if cut is not None:
+            cleaned = cleaned[: cut.start()]
+    return cleaned.strip()
+
+
+def extract_json_object(text: str) -> dict[str, Any]:
+    """Extract the first JSON object from a raw model response.
+
+    Tolerates reasoning blocks, markdown code fences and leading prose such as
+    "Here is the decision:".
+
+    Args:
+        text: Raw assistant content.
+
+    Returns:
+        The decoded JSON object.
+
+    Raises:
+        DecisionError: when no JSON object can be decoded.
+    """
+    cleaned = strip_reasoning(text)
+    cleaned = _CODE_FENCE.sub("", cleaned).strip()
+    start = cleaned.find("{")
+    if start == -1:
+        raise DecisionError("no JSON object found in model response")
+    for end in _object_ends(cleaned, start):
+        try:
+            data = json.loads(cleaned[start : end + 1])
+        except ValueError:
+            continue
+        if isinstance(data, dict):
+            return data
+    raise DecisionError("invalid or unterminated JSON object in model response")
+
+
+def _object_ends(text: str, start: int) -> list[int]:
+    """Return the indices at which the JSON object starting at ``start`` closes.
+
+    Braces inside string literals are ignored, so a rationale containing
+    ``"}"`` does not truncate the object.
+    """
+    ends: list[int] = []
+    depth = 0
+    in_string = False
+    escaped = False
+    for index in range(start, len(text)):
+        char = text[index]
+        if in_string:
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == '"':
+                in_string = False
+            continue
+        if char == '"':
+            in_string = True
+        elif char == "{":
+            depth += 1
+        elif char == "}":
+            depth -= 1
+            if depth == 0:
+                ends.append(index)
+    return ends
+
+
 __all__ = [
     "Action",
     "DecisionError",
@@ -212,4 +307,6 @@ __all__ = [
     "DECISION_JSON_SCHEMA",
     "build_response_format",
     "estimate_tokens",
+    "strip_reasoning",
+    "extract_json_object",
 ]

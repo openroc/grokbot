@@ -35,14 +35,14 @@ from typing import Any, Callable, Mapping
 from .alerts import Notifier
 from .audit import AIDecisionLog, AuditStore, OrderRecord, RiskEvaluation, SystemEvent
 from .clients.binance import BinanceClient
-from .config import Settings
+from .config import Settings, resolve_proxy
 from .decision import DecisionEngine, DecisionOutcome, SnapshotBuilder
 from .errors import GrokBotError
 from .execution.broker import Broker
 from .execution.engine import ExecutionEngine, ExecutionResult
 from .execution.live import LiveBroker
 from .execution.paper import PaperBroker
-from .http import ResilientSession
+from .http import ResilientSession, build_session
 from .intel.news import NewsAggregator, NewsItem, RssNewsSource
 from .intel.sentiment import SentimentAggregator
 from .killswitch import read_state as read_kill_switch
@@ -108,17 +108,7 @@ class TradingApp:
             window_s=settings.monitoring.error_window_s,
             webhook=settings.monitoring.alert_webhook,
         )
-        self.session = ResilientSession(
-            timeout_s=settings.network.request_timeout_s,
-            max_retries=settings.network.max_retries,
-            backoff_base_s=settings.network.backoff_base_s,
-            backoff_max_s=settings.network.backoff_max_s,
-            rate_limit_per_s=settings.network.rate_limit_per_s,
-            circuit_failure_threshold=settings.network.circuit_failure_threshold,
-            circuit_reset_s=settings.network.circuit_reset_s,
-            proxy=settings.network.proxy,
-            user_agent=settings.network.user_agent,
-        )
+        self.session = build_session(settings)
         self.client = client or BinanceClient(settings.network.exchange_host, self.session)
         self.recorder = recorder
 
@@ -151,7 +141,7 @@ class TradingApp:
         # -- intelligence ---------------------------------------------------
         self.grok = grok_client
         if self.grok is None and settings.grok.enabled:
-            self.grok = GrokClient(settings.grok, self.session)
+            self.grok = GrokClient(settings.grok, self._grok_session())
         self.gate = TriggerGate(settings.triggers)
         self.audit = audit if audit is not None else AuditStore(settings.monitoring.audit_db_path)
         self.notifier = notifier if notifier is not None else Notifier.from_config(
@@ -198,6 +188,21 @@ class TradingApp:
         self._budget_day = datetime.now(timezone.utc).date()
 
     # -- construction -------------------------------------------------------
+    def _grok_session(self) -> ResilientSession:
+        """Return the HTTP session used for model calls.
+
+        The exchange needs the outbound proxy, while the model endpoint often
+        lives inside the LAN (an OpenAI-compatible gateway) and is *not*
+        reachable through that proxy.  ``grok.proxy`` decides which route the
+        decision layer takes; when it matches the shared session the session is
+        reused.
+        """
+        settings = self.settings
+        raw = settings.grok.proxy if settings.grok.proxy else settings.network.proxy
+        if resolve_proxy(raw) == resolve_proxy(settings.network.proxy):
+            return self.session
+        return build_session(settings, proxy=raw)
+
     def _build_broker(self) -> Broker:
         """Build the broker for the configured mode."""
         if self.settings.is_live:
@@ -1008,7 +1013,18 @@ def doctor(settings: Settings, *, check_network: bool = True) -> dict[str, Any]:
     else:
         add("grok-api-key", True, "the Grok decision engine is disabled")
 
-    client = BinanceClient(settings.network.exchange_host)
+    # The connectivity probe must use the same transport as the trading loop,
+    # otherwise the check bypasses a configured proxy and reports a false
+    # "unreachable" for every proxied deployment.
+    session: ResilientSession | None = None
+    if check_network:
+        session = ResilientSession(
+            timeout_s=settings.network.request_timeout_s,
+            max_retries=1,
+            rate_limit_per_s=settings.network.rate_limit_per_s,
+            proxy=resolve_proxy(settings.network.proxy),
+        )
+    client = BinanceClient(settings.network.exchange_host, session)
     if settings.is_live:
         add(
             "binance-credentials",
@@ -1026,12 +1042,6 @@ def doctor(settings: Settings, *, check_network: bool = True) -> dict[str, Any]:
     )
 
     if check_network:
-        session = ResilientSession(
-            timeout_s=settings.network.request_timeout_s,
-            max_retries=1,
-            rate_limit_per_s=settings.network.rate_limit_per_s,
-            proxy=settings.network.proxy,
-        )
         try:
             symbol = settings.symbols[0] if settings.symbols else "BTCUSDT"
             price = client.get_ticker_price(symbol)
@@ -1039,7 +1049,8 @@ def doctor(settings: Settings, *, check_network: bool = True) -> dict[str, Any]:
         except Exception as exc:  # noqa: BLE001 - doctor reports, never raises
             add("binance-api", False, f"unreachable: {exc}")
         finally:
-            session.close()
+            if session is not None:
+                session.close()
     return report
 
 

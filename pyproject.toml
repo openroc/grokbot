@@ -19,6 +19,8 @@ dependencies = [
 # Live trading uses the built-in HMAC-SHA256 Binance REST client - no extra
 # exchange SDK is required.  `dev` pulls in the test tooling.
 dev = ["pytest>=8.0", "pytest-cov>=5.0"]
+# SOCKS5 proxies need the PySocks transport for `requests`.
+proxy = ["PySocks>=1.7"]
 
 [project.scripts]
 grokbot = "grokbot.cli:main"

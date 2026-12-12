@@ -4,3 +4,6 @@ PyYAML>=6.0
 
 # Live trading uses the built-in HMAC-SHA256 Binance REST client
 # (src/grokbot/clients/binance.py) - no exchange SDK is required.
+
+# Optional: SOCKS5 proxy support for `requests`
+#   pip install "grokbot[proxy]"   (or: pip install PySocks>=1.7)

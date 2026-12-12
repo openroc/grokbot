@@ -16,9 +16,14 @@ Environment overrides
 ``GROKBOT_PROXY``           proxy for all HTTP calls
 ``GROKBOT_MODEL``           Grok model id, e.g. ``grok-4.7``
 ``GROKBOT_XAI_API_KEY``     xAI API key (read at call time, never persisted here)
+``GROKBOT_XAI_BASE_URL``    chat-completions base URL of an OpenAI-compatible endpoint
 ``GROKBOT_FEISHU_WEBHOOK``  Feishu/Lark bot webhook for alerts
 ``GROKBOT_ALERT_WEBHOOK``   generic webhook for error-monitoring alerts
 ``GROKBOT_DRY_RUN``         ``1`` keeps outbound alerts on the log only
+
+A ``.env`` file in the working directory (or in the repository root) is
+loaded automatically; values already present in the real environment win.
+The file is git-ignored, so secrets never reach the repository.
 """
 from __future__ import annotations
 
@@ -26,12 +31,16 @@ import os
 from dataclasses import dataclass, field, fields, is_dataclass
 from pathlib import Path
 from typing import Any, Mapping
+from urllib.parse import urlparse
 
 from .errors import ConfigError
 
 DEFAULT_CONFIG_PATH = Path("config/config.yaml")
 
 TRIGGER_MODES = ("paper", "live", "backtest", "simulation")
+
+#: Environment variables that must never be written to a log or a report.
+SECRET_ENV_HINTS = ("KEY", "TOKEN", "SECRET", "PASSWORD", "CREDENTIAL")
 
 
 # Explicit field types.  The module uses ``from __future__ import annotations``,
@@ -75,6 +84,7 @@ FIELD_TYPES: dict[str, dict[str, Any]] = {
         "temperature": float, "max_tokens": int, "timeout_s": float,
         "max_tool_rounds": int, "daily_token_budget": int, "enable_live_search": bool,
         "conversation_id": str, "system_prompt": str, "price_band_pct": float,
+        "proxy": str,
     },
     "TriggerConfig": {
         "interval_s": float, "event_price_move_pct": float, "event_atr_spike": float,
@@ -283,10 +293,17 @@ class GrokConfig:
     conversation_id: str = ""
     system_prompt: str = ""
     price_band_pct: float = 0.02
+    #: Proxy for the model endpoint.  Empty inherits ``network.proxy``;
+    #: ``none`` / ``direct`` bypasses the proxy (for a gateway on the LAN).
+    proxy: str = ""
 
     def validate(self) -> None:
-        if not self.base_url.startswith("https://"):
-            raise ConfigError("grok.base_url must be an https URL")
+        if not self.base_url.startswith(("https://", "http://")):
+            raise ConfigError("grok.base_url must be an http(s) URL")
+        if self.base_url.startswith("http://") and not _is_private_host(self.base_url):
+            raise ConfigError(
+                "grok.base_url must use https unless it points at a loopback or private host"
+            )
         if not self.model:
             raise ConfigError("grok.model must not be empty")
         if not 0 <= self.temperature <= 2:
@@ -420,7 +437,13 @@ class Settings:
     # -- loading -----------------------------------------------------------
     @classmethod
     def load(cls, path: str | Path | None = None) -> "Settings":
-        """Load settings from YAML (if present) plus environment overrides."""
+        """Load settings from YAML (if present) plus environment overrides.
+
+        A ``.env`` file in the working directory or repository root is loaded
+        first, so secrets can stay out of the configuration file and out of
+        the shell history.
+        """
+        load_dotenv()
         cfg_path = Path(path or os.environ.get("GROKBOT_CONFIG", DEFAULT_CONFIG_PATH))
         raw: dict[str, Any] = {}
         if cfg_path.exists():
@@ -430,6 +453,121 @@ class Settings:
 
         settings = _merge_env(raw)
         return cls.validate(settings)  # type: ignore[arg-type]
+
+
+def resolve_proxy(proxy: str | None) -> str | None:
+    """Resolve a proxy setting into a value ``requests`` understands.
+
+    ``None``, an empty string and the words ``none`` / ``direct`` / ``off``
+    mean "no proxy".  Anything else is returned unchanged.
+    """
+    if not proxy:
+        return None
+    value = proxy.strip()
+    if not value or value.lower() in {"none", "direct", "off", "no"}:
+        return None
+    return value
+
+
+def resolve_grok_proxy(settings: "Settings") -> str | None:
+    """Return the proxy the decision layer should use.
+
+    ``grok.proxy`` wins when it is set; otherwise the shared ``network.proxy``
+    is inherited.
+    """
+    raw = settings.grok.proxy if settings.grok.proxy else settings.network.proxy
+    return resolve_proxy(raw)
+
+
+def _is_private_host(url: str) -> bool:
+    """Return ``True`` when ``url`` points at a loopback or private host.
+
+    Plain HTTP is only acceptable for endpoints that do not leave the local
+    network: an OpenAI-compatible gateway on the LAN, a container, or
+    localhost.  Anything else must use HTTPS so the API key is not sent in
+    clear text.
+    """
+    host = (urlparse(url).hostname or "").strip().lower()
+    if not host:
+        return False
+    if host in {"localhost", "localhost.localdomain"}:
+        return True
+    if "." not in host:  # a bare host name can only be resolved inside the LAN
+        return True
+    import ipaddress
+
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    return address.is_private or address.is_loopback or address.is_link_local
+
+
+def _parse_dotenv(path: Path) -> dict[str, str]:
+    """Parse a ``.env`` file into a mapping.
+
+    Supports ``KEY=value``, an optional ``export`` prefix, single or double
+    quotes and ``#`` comments.  Malformed lines are skipped.
+    """
+    values: dict[str, str] = {}
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError:
+        return values
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("export "):
+            line = line[len("export ") :].strip()
+        if "=" not in line:
+            continue
+        key, _, value = line.partition("=")
+        key = key.strip()
+        if not key:
+            continue
+        value = value.strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+            value = value[1:-1]
+        else:
+            value = value.split(" #", 1)[0].strip()
+        values[key] = value
+    return values
+
+
+def load_dotenv(*, override: bool = False) -> dict[str, str]:
+    """Load ``.env`` files into ``os.environ``.
+
+    The working directory is searched first, then the repository root.  Values
+    that already exist in the environment are kept, so an explicit environment
+    variable always wins over the file.  Between the two files the working
+    directory wins - it is the more specific location.
+
+    Args:
+        override: When ``True`` the files win over the existing environment.
+
+    Returns:
+        The variables that were applied.
+    """
+    cwd_env = Path.cwd() / ".env"
+    repo_env = Path(__file__).resolve().parents[2] / ".env"
+    candidates = [repo_env]
+    if cwd_env != repo_env:
+        candidates.append(cwd_env)
+
+    # Merge the files first (the working directory overrides the repository
+    # root), then apply the result to the environment.
+    merged: dict[str, str] = {}
+    for path in candidates:
+        if path.is_file():
+            merged.update(_parse_dotenv(path))
+
+    applied: dict[str, str] = {}
+    for key, value in merged.items():
+        if override or key not in os.environ:
+            os.environ[key] = value
+            applied[key] = value
+    return applied
 
 
 def _read_yaml(path: Path) -> dict[str, Any]:
@@ -497,6 +635,21 @@ def _merge_env(raw: dict[str, Any]) -> Settings:
     if "GROKBOT_MODEL" in env:
         section("grok")
         kwargs["grok"].model = env["GROKBOT_MODEL"]
+    if "GROKBOT_XAI_BASE_URL" in env:
+        section("grok")
+        kwargs["grok"].base_url = env["GROKBOT_XAI_BASE_URL"].strip().rstrip("/")
+    if "GROKBOT_XAI_API_KEY" in env:
+        section("grok")
+        key = env["GROKBOT_XAI_API_KEY"].strip()
+        if key:
+            # The client reads the key from the environment at call time.
+            os.environ.setdefault(kwargs["grok"].api_key_env, key)
+    if "GROKBOT_XAI_PROXY" in env:
+        section("grok")
+        kwargs["grok"].proxy = env["GROKBOT_XAI_PROXY"].strip()
+    if "GROKBOT_XAI_MAX_TOKENS" in env:
+        section("grok")
+        kwargs["grok"].max_tokens = int(env["GROKBOT_XAI_MAX_TOKENS"])
     if "GROKBOT_ALERT_WEBHOOK" in env:
         section("monitoring")
         kwargs["monitoring"].alert_webhook = env["GROKBOT_ALERT_WEBHOOK"]
@@ -522,4 +675,7 @@ __all__ = [
     "IntelConfig",
     "AlertConfig",
     "DEFAULT_CONFIG_PATH",
+    "load_dotenv",
+    "resolve_proxy",
+    "resolve_grok_proxy",
 ]
