@@ -31,6 +31,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from decimal import Decimal
 from typing import Any, Callable, Mapping
+from urllib.parse import urlsplit
 
 from .alerts import Notifier
 from .audit import (
@@ -111,7 +112,7 @@ def build_news_aggregator(settings: Settings, session: Any) -> NewsAggregator:
     """
     sources = [
         RssNewsSource(
-            name=f"feed-{index}",
+            name=_feed_name(url, index),
             url=url,
             session=session,
             timeout_s=settings.intel.request_timeout_s,
@@ -124,6 +125,40 @@ def build_news_aggregator(settings: Settings, session: Any) -> NewsAggregator:
         max_items=settings.intel.max_items,
         lookback_minutes=settings.intel.lookback_minutes,
         min_relevance=settings.intel.min_relevance,
+    )
+
+
+def _feed_name(url: str, index: int) -> str:
+    """Return a human readable name for a feed URL (its host, or ``feed-N``)."""
+    host = urlsplit(url).netloc.lower()
+    if not host:
+        return f"feed-{index}"
+    return host.removeprefix("www.") or f"feed-{index}"
+
+
+def build_news_session(settings: Settings) -> ResilientSession:
+    """Create the HTTP session used for the news fetches.
+
+    The news fetches run **inside** the trading loop, so they must not stall
+    it: the session uses the (shorter) ``intel.request_timeout_s`` and a single
+    attempt instead of the network retry policy.  A dead feed therefore costs
+    one timeout per evaluation - and the per-host circuit breaker makes the
+    following evaluations fail immediately - instead of blocking the loop for
+    minutes.  ``intel.proxy`` decides the route; it is separate from the model
+    route on purpose: a news site blocked on the direct route may still be
+    reachable through a proxy, while the model gateway usually must not go
+    through one.
+    """
+    network = settings.network
+    raw = settings.intel.proxy if settings.intel.proxy else network.proxy
+    return ResilientSession(
+        timeout_s=settings.intel.request_timeout_s,
+        max_retries=0,
+        rate_limit_per_s=network.rate_limit_per_s,
+        circuit_failure_threshold=network.circuit_failure_threshold,
+        circuit_reset_s=network.circuit_reset_s,
+        proxy=resolve_proxy(raw),
+        user_agent=network.user_agent,
     )
 
 
@@ -151,6 +186,9 @@ class TradingApp:
             webhook=settings.monitoring.alert_webhook,
         )
         self.session = build_session(settings)
+        #: Sessions created on top of :attr:`session` (model, news) that have to
+        #: be closed on shutdown as well.
+        self._owned_sessions: list[ResilientSession] = []
         self.client = client or BinanceClient(settings.network.exchange_host, self.session)
         self.recorder = recorder
 
@@ -247,7 +285,20 @@ class TradingApp:
         raw = settings.grok.proxy if settings.grok.proxy else settings.network.proxy
         if resolve_proxy(raw) == resolve_proxy(settings.network.proxy):
             return self.session
-        return build_session(settings, proxy=raw)
+        session = build_session(settings, proxy=raw)
+        self._owned_sessions.append(session)
+        return session
+
+    def _news_session(self) -> ResilientSession:
+        """Return the HTTP session used for the news fetches.
+
+        The news layer gets its own session: its own route (``intel.proxy``),
+        its own timeout and no retries - a dead feed must not stall the
+        trading loop.  The session is owned by the app and closed on shutdown.
+        """
+        session = build_news_session(self.settings)
+        self._owned_sessions.append(session)
+        return session
 
     def _build_broker(self) -> Broker:
         """Build the broker for the configured mode."""
@@ -268,7 +319,11 @@ class TradingApp:
 
     def _build_news(self) -> NewsAggregator:
         """Build the news aggregator from the configured feeds."""
-        return build_news_aggregator(self.settings, self.session)
+        if not self.settings.intel.enabled or not self.settings.intel.feeds:
+            # Without a source there is nothing to fetch: the shared session is
+            # enough and no dedicated news session is opened.
+            return build_news_aggregator(self.settings, self.session)
+        return build_news_aggregator(self.settings, self._news_session())
 
     # -- market data --------------------------------------------------------
     def setup_collector(self, symbols: list[str]) -> MarketDataCollector:
@@ -1023,6 +1078,11 @@ class TradingApp:
         except Exception:  # noqa: BLE001
             logger.exception("error while closing the audit store")
         self.session.close()
+        for session in self._owned_sessions:
+            try:
+                session.close()
+            except Exception:  # noqa: BLE001 - shutdown must not raise
+                logger.exception("error while closing an auxiliary session")
 
     def stop(self) -> None:
         """Ask the trading loop to stop."""
@@ -1071,12 +1131,18 @@ def build_app(settings: Settings, **kwargs: Any) -> TradingApp:
 
 def doctor(settings: Settings, *, check_network: bool = True) -> dict[str, Any]:
     """Check the environment and report problems (used by ``grokbot doctor``)."""
-    report: dict[str, Any] = {"checks": [], "ok": True}
+    report: dict[str, Any] = {"checks": [], "ok": True, "warnings": []}
 
-    def add(name: str, ok: bool, detail: str) -> None:
+    def add(name: str, ok: bool, detail: str, *, critical: bool = True) -> None:
         report["checks"].append({"name": name, "ok": ok, "detail": detail})
         if not ok:
-            report["ok"] = False
+            if critical:
+                report["ok"] = False
+            else:
+                # A non-critical problem is reported but must not fail the
+                # whole environment check: one unreachable news feed does not
+                # make the exchange, the model or the risk gateway unusable.
+                report["warnings"].append(name)
 
     add("config", True, f"mode={settings.mode}, bankroll={settings.risk.bankroll}")
     try:
@@ -1160,6 +1226,33 @@ def doctor(settings: Settings, *, check_network: bool = True) -> dict[str, Any]:
             if client.has_credentials()
             else "missing BINANCE_API_KEY / BINANCE_API_SECRET",
         )
+
+    # Probe every configured feed with the transport the trading loop uses for
+    # the news, so a blocked or rate-limited source is visible here instead of
+    # silently shrinking the model's context.
+    if check_network and settings.intel.enabled and feeds:
+        # The probe uses the very same transport as the trading loop: its own
+        # route (``intel.proxy``), the intel timeout and a single attempt.
+        news_session = build_news_session(settings)
+        try:
+            for index, url in enumerate(feeds):
+                name = _feed_name(url, index)
+                try:
+                    response = news_session.get(url)
+                    add(
+                        f"feed-{name}",
+                        True,
+                        f"HTTP {response.status_code}, {len(response.text)} bytes",
+                    )
+                except Exception as exc:  # noqa: BLE001 - a broken feed must not break doctor
+                    add(
+                        f"feed-{name}",
+                        False,
+                        f"{type(exc).__name__}: {str(exc)[:160]}",
+                        critical=False,
+                    )
+        finally:
+            news_session.close()
 
     state = read_kill_switch(settings.monitoring.kill_switch_path)
     add(

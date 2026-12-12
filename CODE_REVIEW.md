@@ -352,7 +352,7 @@ $env:PYTHONPATH="$w\src"
 
 - **28 条缺陷已逐条修复**，回归用例分布在 `tests/test_regressions.py`（27 条核心行为）、
   `tests/test_fix_*.py`、`tests/test_simulation.py` 等文件中；当前 `scripts/verify.py`
-  全量通过（424 个用例，退出码 0）。
+  全量通过（444 个用例，退出码 0）。
   > 本轮没有重新逐条复现原始复现步骤；该结论来自代码改动本身与上述回归用例。
 - 随后在**真实联网运行**（`grokbot paper`）中又暴露了两个此前未发现的
   **模型字段单位契约缺陷**，同样已修复并加回归用例：
@@ -379,4 +379,19 @@ $env:PYTHONPATH="$w\src"
 | --- | --- | --- | --- |
 | `grok.daily_token_budget` | `500000` | `2000000` | 实测约 1 万 token/决策，旧值约 2.1 小时就耗尽，评测会整体降级为 HOLD |
 | `triggers.interval_s` | `300.0` | `900.0` | 2 个标的约 8 次/小时 ≈ 80k token/小时，配合新预算可覆盖约一个工作日 |
-| `intel.enabled` | `false` | `true` | 开关打开；`intel.feeds` 仍为空，因此模型当前**仍然看不到任何新闻与情绪**，`grokbot doctor` 与状态里的 `intel_feeds=0` 会明确提示 |
+| `intel.enabled` | `false` | `true` | 开关打开；当时的 `intel.feeds` 仍为空，模型**仍然看不到任何新闻与情绪**，`grokbot doctor` 与状态里的 `intel_feeds=0` 会明确提示（feed 随后单独补齐，见下表） |
+
+- 开关打开之后补齐了**新闻源接线**（用户指定 CoinDesk + Cointelegraph）：
+
+| 变更 | 内容 | 回归用例 |
+| --- | --- | --- |
+| 源清单落地 | `config/config.yaml` 的 `intel.feeds` 写入 CoinDesk 与 Cointelegraph 两个 RSS 地址 | `tests/test_fix_intel_feeds.py::test_shipped_configuration_enables_two_news_feeds` |
+| 新闻独立路由 | 新增 `intel.proxy`（可用 `GROKBOT_INTEL_PROXY` 覆盖），与 `network.proxy` / `grok.proxy` 分开：模型网关常在局域网内不能走代理，新闻站点可能必须走代理。未配置时继承 `network.proxy`；独立会话登记进 `_owned_sessions`，退出时关闭 | `tests/test_fix_intel_feeds.py::test_news_session_*`、`::test_shutdown_closes_the_auxiliary_news_session` |
+| 挂掉的源不再拖住主循环 | 实测 `paper` 时 CoinDesk 不可达，新闻抓取按网络重试策略重试 4 次（10s 超时 ×4 ≈ 45s），**整轮决策被新闻拖住**（21:46:41 启动 → 21:47:25 才第一次评测） | 新闻改用专用会话 `build_news_session()`：超时取 `intel.request_timeout_s`、**不重试**（单次尝试）；挂掉的源每轮只付一次超时，随后由按 host 的熔断器快速失败 | `tests/test_fix_intel_feeds.py::test_a_dead_feed_cannot_stall_the_trading_loop`、`::test_news_session_*` |
+| 源命名 | feed 源名从 `feed-0` 改为 URL 主机名（去 `www.`），日志与报告里可直接定位是哪个源 | `tests/test_fix_intel_feeds.py::test_feed_name_*`、`::test_news_aggregator_names_the_sources_after_their_host` |
+| doctor 逐源探活 | 联网自检时逐个 GET feed，检查项形如 `feed-cointelegraph.com`；失败的源记入 `report["warnings"]`（**不**翻转整体 `ok`，退出码仍为 0） | `tests/test_fix_intel_feeds.py::test_doctor_*` |
+
+> **实测事实（2026-12-12，本机网络）**：`cointelegraph.com/rss` 直连与经代理均可达（HTTP 200，约 52.7 KB）；
+> `www.coindesk.com/arc/outboundfeeds/rss/` 直连超时、经 `socks5h://` 被 Cloudflare 拦截（429）、
+> 经 `socks5://` TLS 握手失败 —— **该源在本机网络当前不可用**，会以 warning 形式出现在 `doctor` 输出里。
+> 需要换源或换代理出口才能让 CoinDesk 真正供货。

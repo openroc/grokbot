@@ -308,10 +308,18 @@ See [`docs/TESTING.md`](docs/TESTING.md).
   reports `llm_tokens`, `llm_token_budget` and `llm_tokens_remaining`, the
   `grokbot doctor` `token-budget` check shows the configured budget, a warning
   is raised below 20%, and the run degrades to HOLD once the budget is exhausted.
-- **News and sentiment are enabled but no feeds are configured yet.** With `intel.enabled=true`
-  and an empty `intel.feeds` list the model still sees no news and no sentiment at all;
-  `grokbot doctor` reports this explicitly under the `intel` check. Feed URLs are the only
-  missing piece — add them to `intel.feeds` in `config/config.yaml` to switch them on.
+- **News and sentiment are enabled with two RSS feeds.** `intel.enabled=true` and
+  `intel.feeds` lists CoinDesk and Cointelegraph, so the model sees headlines and a
+  sentiment summary in every decision. The feeds may use their own route:
+  `intel.proxy` (or `GROKBOT_INTEL_PROXY`) is independent of `network.proxy` and of
+  `grok.proxy`, because a model gateway inside the LAN must not go through an outbound
+  proxy while a news site may require one. `grokbot doctor` probes every configured
+  feed and lists a source that fails under `warnings` — an unreachable feed is reported
+  but never fails the environment check as a whole. News fetching uses its own transport
+  (own timeout `intel.request_timeout_s`, **no retries**), so a dead feed costs one
+  timeout per evaluation instead of stalling the trading loop. With `intel.enabled=true` and an
+  empty `intel.feeds` list the model would still see no news and no sentiment at all;
+  `grokbot doctor` reports that explicitly under the `intel` check.
 - **Three open details in section 9 of the PRD** (target market/instruments, trading
   style and timeframe, technology stack and interaction model) are currently
   implemented against these default assumptions: **cryptocurrency (Binance spot) +

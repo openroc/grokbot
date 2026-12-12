@@ -39,6 +39,7 @@ htmlcov/
 .ruff_cache/
 
 # Temporary command output captured during a session
+.*_out.txt
 .*.out.txt
 
 # Editors / OS

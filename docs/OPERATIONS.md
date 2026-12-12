@@ -49,6 +49,13 @@ grokbot doctor
 联网时还会对每个交易对加一项 `filters-<SYMBOL>`，打印交易所报告的
 `tick / step / min_qty / min_notional`，用来核对第 2 节说的两个下限。
 
+`intel.enabled` 为真且配了 feed 时，还会逐个探活每个源，检查项形如
+`feed-cointelegraph.com`（源名取 URL 主机名）。探活走的是**新闻专用路由**
+（`intel.proxy`，未配置则继承 `network.proxy`）、超时取 `intel.request_timeout_s`、
+不重试，与交易循环里抓新闻用的传输完全一致。**单个 feed 失败只进 `warnings`**，
+不影响整体 `ok` 与退出码——一个新闻源挂掉不应该让交易所、模型或风控网关跟着判失败。
+`doctor` 的输出里 `warnings: [...]` 列出失败的源名。
+
 所有检查项 `ok` 才继续。任一失败都会让整体 `ok: false`。
 
 ---

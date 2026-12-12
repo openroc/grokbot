@@ -62,6 +62,13 @@ def _grok_session(settings: Settings):
     return build_session(settings, proxy=raw)
 
 
+def _news_session(settings: Settings):
+    """Session for the news feeds: own route (``intel.proxy``), own timeout, no retries."""
+    from .app import build_news_session
+
+    return build_news_session(settings)
+
+
 # -- commands ---------------------------------------------------------------
 def cmd_doctor(args: argparse.Namespace) -> int:
     from .app import doctor
@@ -181,13 +188,14 @@ def cmd_decide(args: argparse.Namespace) -> int:
     settings = _settings(args)
     symbol = args.symbol.upper()
     client = BinanceClient(settings.network.exchange_host, _session(settings))
+    news_session = _news_session(settings)
     try:
         book = client.get_book(symbol, depth=settings.market_data.book_depth)
         # The model can only reason about the market when the snapshot really
         # carries it: candles (and therefore the indicators), news and the
         # sentiment summary are collected here exactly like in the trading
         # loop.  Without them the model answers "insufficient market data".
-        aggregator, news_items = _news_digest(settings, client.session)
+        aggregator, news_items = _news_digest(settings, news_session)
         sentiment = SentimentAggregator()
         builder = SnapshotBuilder(
             candles_provider=lambda s: client.get_klines(
@@ -205,6 +213,7 @@ def cmd_decide(args: argparse.Namespace) -> int:
         snapshot = builder.build(symbol, book, portfolio)
     finally:
         client.session.close()
+        news_session.close()
 
     engine = DecisionEngine(
         GrokClient(settings.grok, _grok_session(settings)),

@@ -95,6 +95,7 @@ FIELD_TYPES: dict[str, dict[str, Any]] = {
     "IntelConfig": {
         "enabled": bool, "feeds": list, "lookback_minutes": int, "max_items": int,
         "request_timeout_s": float, "use_grok_sentiment": bool, "min_relevance": float,
+        "proxy": str,
     },
     "AlertConfig": {
         "feishu_webhook": str, "telegram_bot_token": str, "telegram_chat_id": str,
@@ -361,6 +362,10 @@ class IntelConfig:
     request_timeout_s: float = 10.0
     use_grok_sentiment: bool = False
     min_relevance: float = 0.2
+    #: Proxy used for the news fetches only.  ``""`` inherits ``network.proxy``;
+    #: a different value gives the feeds their own route, which matters when
+    #: the model endpoint lives in the LAN but the news sites do not.
+    proxy: str = ""
 
     def validate(self) -> None:
         if self.lookback_minutes <= 0:
@@ -653,6 +658,9 @@ def _merge_env(raw: dict[str, Any]) -> Settings:
     if "GROKBOT_XAI_PROXY" in env:
         section("grok")
         kwargs["grok"].proxy = env["GROKBOT_XAI_PROXY"].strip()
+    if "GROKBOT_INTEL_PROXY" in env:
+        section("intel")
+        kwargs["intel"].proxy = env["GROKBOT_INTEL_PROXY"].strip()
     if "GROKBOT_XAI_MAX_TOKENS" in env:
         section("grok")
         kwargs["grok"].max_tokens = int(env["GROKBOT_XAI_MAX_TOKENS"])

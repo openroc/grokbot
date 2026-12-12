@@ -115,7 +115,9 @@ triggers:
 # -- news / sentiment --------------------------------------------------------
 intel:
   enabled: true
-  feeds: []                     # fill in the RSS feed URLs to use
+  feeds:
+    - "https://cointelegraph.com/rss"
+    - "https://www.coindesk.com/arc/outboundfeeds/rss/"
   lookback_minutes: 120
   max_items: 20
   request_timeout_s: 10.0

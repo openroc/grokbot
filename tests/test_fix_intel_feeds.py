@@ -1,0 +1,312 @@
+"""News feed wiring: per-purpose proxy, feed naming and the doctor feed probe.
+
+The news layer got its own route (``intel.proxy``) because the model gateway
+usually lives in the LAN and must not go through a proxy, while a news site
+may only be reachable through one.  The feed sources are also named after
+their host (instead of ``feed-0``) so that a failing source is identifiable
+in the logs and in the ``doctor`` report.  A single unreachable feed is a
+warning, not a broken environment.
+"""
+from __future__ import annotations
+
+import pytest
+
+from grokbot import app as app_module
+from grokbot.config import IntelConfig, Settings, _merge_env
+
+PROXY = "socks5://127.0.0.1:1080"
+OTHER_PROXY = "http://127.0.0.1:7890"
+
+FEEDS = [
+    "https://cointelegraph.com/rss",
+    "https://www.coindesk.com/arc/outboundfeeds/rss/",
+]
+
+
+# -- feed naming ------------------------------------------------------------
+
+def test_feed_name_uses_the_host_without_the_www_prefix():
+    assert app_module._feed_name("https://cointelegraph.com/rss", 0) == "cointelegraph.com"
+    assert app_module._feed_name("https://www.coindesk.com/rss", 1) == "coindesk.com"
+
+
+def test_feed_name_falls_back_to_the_index_when_the_host_is_unknown():
+    assert app_module._feed_name("not-a-url", 3) == "feed-3"
+
+
+def test_news_aggregator_names_the_sources_after_their_host():
+    settings = Settings()
+    settings.intel.feeds = list(FEEDS)
+    aggregator = app_module.build_news_aggregator(settings, session=None)
+    assert [source.name for source in aggregator.sources] == [
+        "cointelegraph.com",
+        "coindesk.com",
+    ]
+    assert [source.url for source in aggregator.sources] == FEEDS
+
+
+# -- the news route ---------------------------------------------------------
+
+def test_intel_proxy_defaults_to_inheriting_the_network_proxy():
+    assert IntelConfig().proxy == ""
+
+
+def test_merge_env_applies_the_news_proxy_override(monkeypatch):
+    monkeypatch.setenv("GROKBOT_INTEL_PROXY", OTHER_PROXY)
+    settings = _merge_env({})
+    assert settings.intel.proxy == OTHER_PROXY
+    monkeypatch.delenv("GROKBOT_INTEL_PROXY", raising=False)
+
+
+def test_news_session_is_always_its_own_session(settings, tmp_path):
+    """The news layer never shares the exchange session: own timeout, no retries."""
+    settings.network.proxy = ""
+    settings.intel.proxy = ""
+    app = _make_app(settings, tmp_path)
+    session = app._news_session()
+    assert session is not app.session
+    assert session.timeout_s == settings.intel.request_timeout_s
+    assert session.max_retries == 0
+    assert session in app._owned_sessions
+
+
+def test_news_session_gets_its_own_route_when_the_proxy_differs(settings, tmp_path):
+    settings.network.proxy = PROXY
+    settings.intel.proxy = OTHER_PROXY
+    app = _make_app(settings, tmp_path)
+    session = app._news_session()
+    assert session is not app.session
+    assert session.proxy == OTHER_PROXY
+    assert session in app._owned_sessions
+
+
+def test_news_session_inherits_the_network_proxy(settings, tmp_path):
+    settings.network.proxy = PROXY
+    settings.intel.proxy = ""
+    app = _make_app(settings, tmp_path)
+    session = app._news_session()
+    assert session.proxy == PROXY
+    assert session.max_retries == 0
+
+
+def test_a_dead_feed_cannot_stall_the_trading_loop(settings, tmp_path):
+    """One attempt per feed: the loop pays one timeout, not the whole retry policy."""
+    settings.network.max_retries = 3
+    settings.intel.request_timeout_s = 5.0
+    session = app_module.build_news_session(settings)
+    assert session.max_retries == 0
+    assert session.timeout_s == 5.0
+
+
+def test_no_news_session_is_opened_without_a_configured_feed(settings, tmp_path):
+    settings.intel.enabled = False
+    settings.intel.feeds = []
+    app = _make_app(settings, tmp_path)
+    assert app._owned_sessions == []
+    assert app.news.sources == []
+
+
+def test_shutdown_closes_the_auxiliary_news_session(settings, monkeypatch, tmp_path):
+    settings.network.proxy = PROXY
+    settings.intel.proxy = OTHER_PROXY
+    app = _make_app(settings, tmp_path)
+    session = app._news_session()
+    closed: list[object] = []
+    monkeypatch.setattr(session, "close", lambda: closed.append(session))
+    app.shutdown()
+    assert closed == [session]
+
+
+def test_cli_news_session_uses_the_dedicated_news_transport():
+    from grokbot import cli as cli_module
+
+    settings = Settings()
+    settings.network.proxy = PROXY
+    settings.intel.proxy = OTHER_PROXY
+    session = cli_module._news_session(settings)
+    assert session.proxy == OTHER_PROXY
+    assert session.max_retries == 0
+    assert session.timeout_s == settings.intel.request_timeout_s
+    session.close()
+
+
+# -- the doctor feed probe --------------------------------------------------
+
+class _FakeResponse:
+    def __init__(self, status_code: int = 200, text: str = "<rss/>") -> None:
+        self.status_code = status_code
+        self.text = text
+
+
+class _FakeSession:
+    """Stand-in for :class:`ResilientSession` used by the doctor probe."""
+
+    def __init__(self, **kwargs) -> None:
+        self.kwargs = kwargs
+        self.proxy = kwargs.get("proxy")
+        self.closed = False
+
+    def get(self, url: str, **kwargs):
+        behaviour = _FEED_BEHAVIOUR.get(url)
+        if behaviour is None:
+            return _FakeResponse()
+        if isinstance(behaviour, Exception):
+            raise behaviour
+        return behaviour
+
+    def close(self) -> None:
+        self.closed = True
+
+
+_FEED_BEHAVIOUR: dict[str, object] = {}
+
+
+class _FakeClient:
+    """Stand-in for :class:`BinanceClient` that never touches the network."""
+
+    def __init__(self, base_url: str = "", session=None, **kwargs) -> None:
+        self.base_url = base_url
+        self.session = session
+
+    def has_credentials(self) -> bool:
+        return False
+
+    def get_ticker_price(self, symbol: str):
+        from decimal import Decimal
+
+        return Decimal("47664.69")
+
+    def symbol_filters(self, symbol: str) -> dict[str, float]:
+        return {
+            "tick_size": 0.01,
+            "step_size": 0.00001,
+            "min_qty": 0.00001,
+            "min_notional": 5.0,
+        }
+
+
+@pytest.fixture(autouse=True)
+def _clean_feed_behaviour():
+    _FEED_BEHAVIOUR.clear()
+    yield
+    _FEED_BEHAVIOUR.clear()
+
+
+def _make_app(settings, tmp_path):
+    """Build a trading app that keeps its audit database out of the repo."""
+    settings.monitoring.audit_db_path = str(tmp_path / "audit.sqlite")
+    settings.monitoring.kill_switch_path = str(tmp_path / "kill_switch.json")
+    return app_module.TradingApp(settings, client=_FakeClient(), broker=object())
+
+
+def _doctor(settings, monkeypatch, tmp_path):
+    monkeypatch.setattr(app_module, "BinanceClient", _FakeClient)
+    monkeypatch.setattr(app_module, "ResilientSession", _FakeSession)
+    settings.monitoring.kill_switch_path = str(tmp_path / "kill_switch.json")
+    return app_module.doctor(settings, check_network=True)
+
+
+def test_doctor_probes_every_configured_feed(settings, monkeypatch, tmp_path):
+    settings.intel.enabled = True
+    settings.intel.feeds = list(FEEDS)
+    report = _doctor(settings, monkeypatch, tmp_path)
+
+    names = [c["name"] for c in report["checks"]]
+    assert "feed-cointelegraph.com" in names
+    assert "feed-coindesk.com" in names
+    assert report["warnings"] == []
+
+
+def test_doctor_reports_an_unreachable_feed_as_a_warning_only(settings, monkeypatch, tmp_path):
+    settings.intel.enabled = True
+    settings.intel.feeds = list(FEEDS)
+    _FEED_BEHAVIOUR["https://www.coindesk.com/arc/outboundfeeds/rss/"] = RuntimeError(
+        "connection timed out"
+    )
+
+    report = _doctor(settings, monkeypatch, tmp_path)
+
+    failed = next(c for c in report["checks"] if c["name"] == "feed-coindesk.com")
+    assert failed["ok"] is False
+    assert "RuntimeError" in failed["detail"]
+    assert report["warnings"] == ["feed-coindesk.com"]
+    # One broken feed must not flip the whole environment check.
+    assert report["ok"] is True
+
+
+def test_doctor_does_not_probe_feeds_when_the_intel_layer_is_off(settings, monkeypatch, tmp_path):
+    settings.intel.enabled = False
+    settings.intel.feeds = list(FEEDS)
+    report = _doctor(settings, monkeypatch, tmp_path)
+
+    names = [c["name"] for c in report["checks"]]
+    assert not any(name.startswith("feed-") for name in names)
+
+
+def test_doctor_does_not_probe_feeds_without_a_configured_source(settings, monkeypatch, tmp_path):
+    settings.intel.enabled = True
+    settings.intel.feeds = []
+    report = _doctor(settings, monkeypatch, tmp_path)
+
+    names = [c["name"] for c in report["checks"]]
+    assert not any(name.startswith("feed-") for name in names)
+    assert report["ok"] is True
+
+
+def test_doctor_probes_the_feeds_through_the_news_route(monkeypatch, settings, tmp_path):
+    """The probe must use ``intel.proxy`` - the route the trading loop uses."""
+    settings.intel.enabled = True
+    settings.intel.feeds = [FEEDS[0]]
+    settings.network.proxy = PROXY
+    settings.intel.proxy = OTHER_PROXY
+
+    created: list[_FakeSession] = []
+
+    class _RecordingSession(_FakeSession):
+        def __init__(self, **kwargs) -> None:
+            super().__init__(**kwargs)
+            created.append(self)
+
+    monkeypatch.setattr(app_module, "BinanceClient", _FakeClient)
+    monkeypatch.setattr(app_module, "ResilientSession", _RecordingSession)
+    settings.monitoring.kill_switch_path = str(tmp_path / "kill_switch.json")
+
+    app_module.doctor(settings, check_network=True)
+
+    assert [session.proxy for session in created] == [PROXY, OTHER_PROXY]
+
+
+# -- the status reports the feed count --------------------------------------
+
+def test_status_reports_the_number_of_configured_feeds(settings, tmp_path):
+    settings.intel.enabled = True
+    settings.intel.feeds = list(FEEDS)
+    app = _make_app(settings, tmp_path)
+    status = app.status()
+    assert status.intel_feeds == 2
+    assert status.intel_enabled is True
+
+
+def test_status_separates_the_switch_from_the_feed_count(settings, tmp_path):
+    settings.intel.enabled = True
+    settings.intel.feeds = []
+    app = _make_app(settings, tmp_path)
+    status = app.status()
+    assert status.intel_feeds == 0
+    assert status.intel_enabled is False
+
+
+# -- the shipped configuration ----------------------------------------------
+
+def test_shipped_configuration_enables_two_news_feeds():
+    from pathlib import Path
+
+    import yaml
+
+    config_path = Path(__file__).resolve().parents[1] / "config" / "config.yaml"
+    raw = yaml.safe_load(config_path.read_text(encoding="utf-8"))
+    intel = raw["intel"]
+    assert intel["enabled"] is True
+    assert len(intel["feeds"]) == 2
+    assert any("cointelegraph" in url for url in intel["feeds"])
+    assert any("coindesk" in url for url in intel["feeds"])

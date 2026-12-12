@@ -283,9 +283,22 @@ grok:
 | `request_timeout_s` | `10.0` | `> 0` | 抓取超时 |
 | `use_grok_sentiment` | `false` | — | 是否用模型做情绪打分（默认用词典） |
 | `min_relevance` | `0.2` | — | 相关度阈值 |
+| `proxy` | `""` | — | 新闻抓取专用代理；`""` 表示继承 `network.proxy` |
 
 > `feeds: []` 时，**模型看不到任何新闻与情绪**（快照里的 `news` / `sentiment` 为空），
 > 即使 `enabled: true` 也一样。`grokbot doctor` 会明确提示这一点。
+
+> **`proxy` 为什么独立于 `network.proxy`**：模型网关通常在局域网内、**不能**走代理，
+> 而新闻站点可能**只能**走代理。`intel.proxy` 给新闻单独一条路由，
+> 未配置时继承 `network.proxy`；也可以用环境变量 `GROKBOT_INTEL_PROXY` 覆盖。
+
+> **`doctor` 会逐个探活 feed**：失败的 feed 记入 `warnings`（**不**影响整体 `ok`
+> 与退出码），因为一个新闻源挂掉不应该让交易所、模型或风控网关跟着判失败。
+> 源名取 URL 的主机名（去掉 `www.`），例如 `feed-cointelegraph.com`。
+
+> **新闻抓取不会拖住主循环**：新闻用专用会话，超时取 `intel.request_timeout_s`、
+> **不重试**（单次尝试）。挂掉的源每轮只付一次超时，随后由按 host 的熔断器快速失败；
+> 交易所与模型请求仍按 `network` 的重试策略走。
 
 ---
 
@@ -324,6 +337,7 @@ grok:
 | `GROKBOT_XAI_BASE_URL` | 覆盖 `grok.base_url`（OpenAI 兼容端点） |
 | `GROKBOT_XAI_API_KEY` | 覆盖模型密钥，按 `grok.api_key_env` 指定的名字导出 |
 | `GROKBOT_XAI_PROXY` | 覆盖 `grok.proxy`（模型端点专用代理） |
+| `GROKBOT_INTEL_PROXY` | 覆盖 `intel.proxy`（新闻源专用代理） |
 | `GROKBOT_XAI_MAX_TOKENS` | 覆盖 `grok.max_tokens` |
 | `GROKBOT_FEISHU_WEBHOOK` | 覆盖 `alerts.feishu_webhook` |
 | `GROKBOT_ALERT_WEBHOOK` | 覆盖 `monitoring.alert_webhook` |
@@ -454,12 +468,15 @@ triggers:
 
 intel:
   enabled: true
-  feeds: []
+  feeds:
+    - "https://cointelegraph.com/rss"
+    - "https://www.coindesk.com/arc/outboundfeeds/rss/"
   lookback_minutes: 120
   max_items: 20
   request_timeout_s: 10.0
   use_grok_sentiment: false
   min_relevance: 0.2
+  proxy: ""
 
 alerts:
   feishu_webhook: null
