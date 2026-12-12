@@ -292,6 +292,12 @@ grok:
 > 而新闻站点可能**只能**走代理。`intel.proxy` 给新闻单独一条路由，
 > 未配置时继承 `network.proxy`；也可以用环境变量 `GROKBOT_INTEL_PROXY` 覆盖。
 
+> **SOCKS5 代理请用 `socks5h://`**：`socks5://` 会先用**本机 DNS** 解析域名再连隧道，
+> `socks5h://` 则把域名交给代理去解析。本机 DNS 被污染/劫持时（解析结果落在
+> 无关网段），`socks5://` 的每一个新闻源都会失败，而同一个站点在浏览器里能正常打开——
+> 因为浏览器走的是代理的远端解析。`grokbot doctor` 的 `intel-route` 检查项会指出这一点：
+> 路由是 `socks5://` 时该项 `ok: false` 并计入 `warnings`，提示改用 `socks5h://`。
+
 > **`doctor` 会逐个探活 feed**：失败的 feed 记入 `warnings`（**不**影响整体 `ok`
 > 与退出码），因为一个新闻源挂掉不应该让交易所、模型或风控网关跟着判失败。
 > 源名取 URL 的主机名（去掉 `www.`），例如 `feed-cointelegraph.com`。

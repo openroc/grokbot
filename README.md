@@ -319,7 +319,11 @@ See [`docs/TESTING.md`](docs/TESTING.md).
   (own timeout `intel.request_timeout_s`, **no retries**), so a dead feed costs one
   timeout per evaluation instead of stalling the trading loop. With `intel.enabled=true` and an
   empty `intel.feeds` list the model would still see no news and no sentiment at all;
-  `grokbot doctor` reports that explicitly under the `intel` check.
+  `grokbot doctor` reports that explicitly under the `intel` check. Use a **`socks5h://`**
+  proxy for the feeds: `socks5://` resolves the host name with the local resolver, so a
+  filtered or poisoned local DNS breaks every feed while the same site still opens in a
+  browser. The `intel-route` check of `grokbot doctor` reports the effective route and
+  flags a `socks5://` route under `warnings`.
 - **Three open details in section 9 of the PRD** (target market/instruments, trading
   style and timeframe, technology stack and interaction model) are currently
   implemented against these default assumptions: **cryptocurrency (Binance spot) +

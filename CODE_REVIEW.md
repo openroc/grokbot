@@ -352,7 +352,7 @@ $env:PYTHONPATH="$w\src"
 
 - **28 条缺陷已逐条修复**，回归用例分布在 `tests/test_regressions.py`（27 条核心行为）、
   `tests/test_fix_*.py`、`tests/test_simulation.py` 等文件中；当前 `scripts/verify.py`
-  全量通过（444 个用例，退出码 0）。
+  全量通过（452 个用例，退出码 0）。
   > 本轮没有重新逐条复现原始复现步骤；该结论来自代码改动本身与上述回归用例。
 - 随后在**真实联网运行**（`grokbot paper`）中又暴露了两个此前未发现的
   **模型字段单位契约缺陷**，同样已修复并加回归用例：
@@ -392,6 +392,48 @@ $env:PYTHONPATH="$w\src"
 | doctor 逐源探活 | 联网自检时逐个 GET feed，检查项形如 `feed-cointelegraph.com`；失败的源记入 `report["warnings"]`（**不**翻转整体 `ok`，退出码仍为 0） | `tests/test_fix_intel_feeds.py::test_doctor_*` |
 
 > **实测事实（2026-12-12，本机网络）**：`cointelegraph.com/rss` 直连与经代理均可达（HTTP 200，约 52.7 KB）；
-> `www.coindesk.com/arc/outboundfeeds/rss/` 直连超时、经 `socks5h://` 被 Cloudflare 拦截（429）、
-> 经 `socks5://` TLS 握手失败 —— **该源在本机网络当前不可用**，会以 warning 形式出现在 `doctor` 输出里。
-> 需要换源或换代理出口才能让 CoinDesk 真正供货。
+> `www.coindesk.com/arc/outboundfeeds/rss/` 直连超时、经 `socks5://` TLS 握手失败 —— 根因与修复见下节。
+
+## 新闻源抓不到：Chrome 实测与根因定位（2026-12-12）
+
+用户反馈「浏览器里可以打开 `https://www.coindesk.com/`」，并要求用 MCode 的 Chrome 插件实测。
+用插件在用户自己的 Chrome 里取 `https://www.coindesk.com/arc/outboundfeeds/rss/`：**HTTP 200、
+`application/xml`、137 883 字节真实 RSS**（`<title>CoinDesk: Bitcoin, Ethereum, Crypto News and Price Data</title>`）；
+页面内 `fetch` 同一 URL 也能拿到内容，`api.ipify.org` 显示浏览器出口 IP = `52.74.177.202`
+（AWS 新加坡），与本机代理出口**一致**。即：浏览器能开 ≠ bot 能抓，但两者出口相同，
+差别只在 **DNS 解析位置**和**请求节奏**。
+
+### 两个叠加的根因
+
+1. **本机 DNS 被污染**：`www.coindesk.com` → `108.160.166.148`、`coindesk.com` → `104.244.46.85`
+   （都是 Twitter 网段）；`cointelegraph.com` → `104.18.197.52/198.52`（Cloudflare，正常）。
+   经 DoH（`dns.google`）查到的真实 A 记录是 `76.76.21.123` / `66.33.60.35`（Vercel）。
+   `socks5://` 由**本机**解析域名 → 连到污染 IP → TLS 握手失败 / 读超时；
+   `socks5h://` 由**代理**解析 → 正常抵达 Vercel（响应头 `server: Vercel`、`x-vercel-id: sin1::...`）。
+   直连真实 IP 也会被 RST（`ConnectionResetError`），说明必须走代理。
+2. **出口 IP 被 Vercel 限流**：连续探测把 `52.74.177.202` 打限流 → HTTP 429
+   （纯文本 `Too Many Requests` 或 JSON `{"error":{"code":"429",...}}`）；
+   带浏览器 UA 时还会返回 Vercel Security Checkpoint 拦截页（HTML，429）。
+   **限流是 IP 级**——限流窗口内浏览器同样 429。`Accept` 头与此无关
+   （`application/json` 与 `application/rss+xml` 同时 429 / 同时 200）。
+   冷却后复测即恢复 200（27 991 B）。
+
+### 落地的修复
+
+| 变更 | 内容 | 回归用例 |
+| --- | --- | --- |
+| 新闻路由改用远端 DNS | 本机 `.env` 写入 `GROKBOT_INTEL_PROXY=socks5h://127.0.0.1:1080`（git-ignored，值不回显）；**代码不静默改写代理语义** | — |
+| `intel-route` 自检项 | `doctor` 新增检查项，打印新闻实际路由；路由为 `socks5://`（本机解析）时 `ok: false` 并计入 `warnings`，提示改用 `socks5h://` | `tests/test_fix_intel_feeds.py::test_doctor_warns_when_the_feed_route_resolves_the_names_locally`、`::test_doctor_accepts_a_route_that_resolves_the_names_remotely`、`::test_doctor_does_not_report_a_route_when_the_news_layer_is_off` |
+| 路由判定工具 | `app.news_route()` 解析新闻实际路由，`app.uses_local_dns()` 判定是否本机解析域名 | `tests/test_fix_intel_feeds.py::test_news_route_*`、`::test_a_socks5_route_resolves_the_host_name_locally` |
+| RSS 的 Accept 头 | `ResilientSession` 新增 `default_accept`（默认仍是 `application/json`，模型路由不受影响），新闻会话改用 `application/rss+xml, application/xml;q=0.9, */*;q=0.8` | `tests/test_fix_intel_feeds.py::test_news_session_asks_for_a_feed_content_type`、`::test_the_shared_session_still_asks_for_json` |
+
+### 修复后的实测
+
+- `grokbot doctor`：退出码 0；`intel-route: feed route: socks5h://127.0.0.1:1080`（ok）、
+  `feed-cointelegraph.com: HTTP 200, 52705 bytes`、`feed-coindesk.com: HTTP 200, 27974 bytes`。
+- 真实代码路径（`build_news_session` → `RssNewsSource.fetch` → `NewsAggregator.collect`）：
+  Cointelegraph 正常解析出 5 条（标题 + 发布时间齐全），CoinDesk 同样解析出 5 条
+  （如「Bitcoin rebounds toward $48,000 as it closes in on snapping nine-week…」）。
+- 仍存在的客观限制：CoinDesk 的 RSS 出口按 IP 限流，连续跑 `doctor` / `paper` / `decide`
+  会偶发 429，表现为某个源这一轮没有新闻（其余源照常）。bot 的新闻频率是每个决策周期一次
+  （本机 900 s），正常节奏不会触发；需要冗余可再往 `intel.feeds` 补源（尚未拍板）。

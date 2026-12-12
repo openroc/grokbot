@@ -50,7 +50,7 @@ from .execution.broker import Broker
 from .execution.engine import ExecutionEngine, ExecutionResult
 from .execution.live import LiveBroker
 from .execution.paper import PaperBroker
-from .http import ResilientSession, build_session
+from .http import ResilientSession, build_session, redact_url
 from .intel.news import NewsAggregator, NewsItem, RssNewsSource
 from .intel.sentiment import SentimentAggregator
 from .killswitch import read_state as read_kill_switch
@@ -136,6 +136,37 @@ def _feed_name(url: str, index: int) -> str:
     return host.removeprefix("www.") or f"feed-{index}"
 
 
+#: ``Accept`` header used for the feed requests.  The feeds are RSS documents,
+#: so the default JSON content type of the shared session would ask for
+#: something the sites do not serve.
+NEWS_ACCEPT = "application/rss+xml, application/xml;q=0.9, */*;q=0.8"
+
+
+def news_route(settings: Settings) -> str | None:
+    """Return the resolved route used for the news fetches.
+
+    ``intel.proxy`` wins; an empty value inherits ``network.proxy``.  ``None``
+    means "no proxy".
+    """
+    raw = settings.intel.proxy if settings.intel.proxy else settings.network.proxy
+    return resolve_proxy(raw)
+
+
+def uses_local_dns(proxy: str | None) -> bool:
+    """Return ``True`` when the proxy resolves the host name locally.
+
+    ``socks5://`` hands the host name to ``requests``, which resolves it with
+    the local resolver before the tunnel is opened.  ``socks5h://`` sends the
+    host name to the proxy, which resolves it itself.  A poisoned or filtered
+    local resolver therefore breaks every ``socks5://`` route while
+    ``socks5h://`` keeps working.
+    """
+    if not proxy:
+        return False
+    scheme = proxy.split("://", 1)[0].strip().lower()
+    return scheme in {"socks5", "socks4", "socks"}
+
+
 def build_news_session(settings: Settings) -> ResilientSession:
     """Create the HTTP session used for the news fetches.
 
@@ -159,6 +190,7 @@ def build_news_session(settings: Settings) -> ResilientSession:
         circuit_reset_s=network.circuit_reset_s,
         proxy=resolve_proxy(raw),
         user_agent=network.user_agent,
+        default_accept=NEWS_ACCEPT,
     )
 
 
@@ -1191,6 +1223,28 @@ def doctor(settings: Settings, *, check_network: bool = True) -> dict[str, Any]:
             True,
             "disabled: the model sees no news and no sentiment (intel.enabled = false)",
         )
+
+    # The route of the feeds decides whether they can be fetched at all: a
+    # "socks5://" proxy resolves the host name with the *local* resolver, so a
+    # filtered or poisoned local DNS silently breaks every feed while the very
+    # same site opens fine in a browser that resolves remotely.
+    if settings.intel.enabled and feeds:
+        route = news_route(settings)
+        if uses_local_dns(route):
+            add(
+                "intel-route",
+                False,
+                "the feed route resolves host names locally (socks5://). Use "
+                "socks5h:// so the proxy resolves them - a poisoned local DNS "
+                "breaks every feed.",
+                critical=False,
+            )
+        else:
+            add(
+                "intel-route",
+                True,
+                f"feed route: {redact_url(route) if route else 'direct'}",
+            )
 
     if settings.grok.enabled:
         import os

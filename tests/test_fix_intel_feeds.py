@@ -130,7 +130,51 @@ def test_cli_news_session_uses_the_dedicated_news_transport():
     session.close()
 
 
+# -- the feed transport -----------------------------------------------------
+
+def test_news_session_asks_for_a_feed_content_type(settings):
+    """The feeds are RSS documents, not JSON."""
+    settings.network.proxy = ""
+    session = app_module.build_news_session(settings)
+    try:
+        assert "application/rss+xml" in session.session.headers["Accept"]
+    finally:
+        session.close()
+
+
+def test_the_shared_session_still_asks_for_json(settings):
+    """The model route keeps its JSON content type."""
+    from grokbot.http import build_session
+
+    session = build_session(settings)
+    try:
+        assert session.session.headers["Accept"] == "application/json"
+    finally:
+        session.close()
+
+
+def test_news_route_prefers_the_intel_proxy(settings):
+    settings.network.proxy = PROXY
+    settings.intel.proxy = OTHER_PROXY
+    assert app_module.news_route(settings) == OTHER_PROXY
+
+
+def test_news_route_inherits_the_network_proxy(settings):
+    settings.network.proxy = PROXY
+    settings.intel.proxy = ""
+    assert app_module.news_route(settings) == PROXY
+
+
+def test_a_socks5_route_resolves_the_host_name_locally():
+    """``socks5://`` resolves the host locally, ``socks5h://`` at the proxy."""
+    assert app_module.uses_local_dns("socks5://127.0.0.1:1080") is True
+    assert app_module.uses_local_dns("socks5h://127.0.0.1:1080") is False
+    assert app_module.uses_local_dns("http://127.0.0.1:7890") is False
+    assert app_module.uses_local_dns(None) is False
+
+
 # -- the doctor feed probe --------------------------------------------------
+
 
 class _FakeResponse:
     def __init__(self, status_code: int = 200, text: str = "<rss/>") -> None:
@@ -274,6 +318,50 @@ def test_doctor_probes_the_feeds_through_the_news_route(monkeypatch, settings, t
     app_module.doctor(settings, check_network=True)
 
     assert [session.proxy for session in created] == [PROXY, OTHER_PROXY]
+
+
+def test_doctor_warns_when_the_feed_route_resolves_the_names_locally(
+    settings, monkeypatch, tmp_path
+):
+    """A "socks5://" feed route breaks every feed on a filtered local DNS."""
+    settings.intel.enabled = True
+    settings.intel.feeds = list(FEEDS)
+    settings.network.proxy = PROXY
+
+    report = _doctor(settings, monkeypatch, tmp_path)
+
+    check = next(c for c in report["checks"] if c["name"] == "intel-route")
+    assert check["ok"] is False
+    assert "socks5h" in check["detail"]
+    assert "intel-route" in report["warnings"]
+    # A wrong route is worth reporting but must not fail the environment check.
+    assert report["ok"] is True
+
+
+def test_doctor_accepts_a_route_that_resolves_the_names_remotely(
+    settings, monkeypatch, tmp_path
+):
+    settings.intel.enabled = True
+    settings.intel.feeds = list(FEEDS)
+    settings.network.proxy = "socks5h://127.0.0.1:1080"
+
+    report = _doctor(settings, monkeypatch, tmp_path)
+
+    check = next(c for c in report["checks"] if c["name"] == "intel-route")
+    assert check["ok"] is True
+    assert "socks5h" in check["detail"]
+    assert "intel-route" not in report["warnings"]
+
+
+def test_doctor_does_not_report_a_route_when_the_news_layer_is_off(
+    settings, monkeypatch, tmp_path
+):
+    settings.intel.enabled = False
+    settings.intel.feeds = list(FEEDS)
+    report = _doctor(settings, monkeypatch, tmp_path)
+
+    names = [c["name"] for c in report["checks"]]
+    assert "intel-route" not in names
 
 
 # -- the status reports the feed count --------------------------------------

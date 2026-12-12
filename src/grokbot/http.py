@@ -192,6 +192,7 @@ class ResilientSession:
         circuit_reset_s: float = 30.0,
         proxy: str | None = None,
         user_agent: str = "grokbot/1.0",
+        default_accept: str = "application/json",
         session: requests.Session | None = None,
         sleep=time.sleep,
     ) -> None:
@@ -209,7 +210,7 @@ class ResilientSession:
         self.user_agent = user_agent
         self._sleep = sleep
         self.session = session or requests.Session()
-        self.session.headers.update({"User-Agent": user_agent, "Accept": "application/json"})
+        self.session.headers.update({"User-Agent": user_agent, "Accept": default_accept})
         if proxy:
             self.session.proxies.update({"http": proxy, "https": proxy})
         self.stats = {"requests": 0, "retries": 0, "failures": 0}
