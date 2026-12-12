@@ -352,14 +352,14 @@ $env:PYTHONPATH="$w\src"
 
 - **28 条缺陷已逐条修复**，回归用例分布在 `tests/test_regressions.py`（27 条核心行为）、
   `tests/test_fix_*.py`、`tests/test_simulation.py` 等文件中；当前 `scripts/verify.py`
-  全量通过（453 个用例，退出码 0）。
+  全量通过（461 个用例，退出码 0）。
   > 本轮没有重新逐条复现原始复现步骤；该结论来自代码改动本身与上述回归用例。
 - 随后在**真实联网运行**（`grokbot paper`）中又暴露了两个此前未发现的
   **模型字段单位契约缺陷**，同样已修复并加回归用例：
 
 | 缺陷 | 触发 | 影响 | 修复 | 回归用例 |
 | --- | --- | --- | --- | --- |
-| 仓位字段单位歧义 | 模型答 `suggested_position_pct: 3.0`（意为 3%），旧 Schema 要求 `[0,1]` 分数 | 有效 BUY 提议被判非法 → 静默降级为 `DEGRADED` | wire key 改为 `position_percent`（0–100，恒按百分比），换算只在 `decision.size_weight()` 一处发生；旧 key 仍按百分比接受并记 WARNING；旧审计行在 `strategy/grok_strategy._normalize_position` 显式换算（旧值 `≤1` 按分数、`>1` 按百分比，两个时代的行都不会被放大 100 倍） | `tests/test_fix_position_percent.py` |
+| 仓位字段单位歧义 | 模型答 `suggested_position_pct: 3.0`（意为 3%），旧 Schema 要求 `[0,1]` 分数 | 有效 BUY 提议被判非法 → 静默降级为 `DEGRADED` | wire key 改为 `position_percent`（0–100，恒按百分比），换算只在 `decision.size_weight()` 一处发生；旧 key 仍被接受并记 WARNING；旧审计行在 `strategy/grok_strategy._normalize_position` 显式换算（旧值 `≤1` 按分数、`>1` 按百分比，两个时代的行都不会被放大 100 倍） | `tests/test_fix_position_percent.py` |
 | 置信度单位歧义 | 模型答 `confidence: 45`（意为 45%），旧 Schema 要求 `[0,1]` 分数 | 同上，提议被丢弃 | `llm/schema.py::_parse_confidence` 接受 `0–100`：`≤1` 按分数、`>1` 按百分比换算并记 WARNING；`TradingDecision.confidence` 内部仍是 0–1 分数 | `tests/test_fix_confidence_percent.py` |
 
 > 两个缺陷的共同根因：**网关（oneapi → MiniMax）不强制执行 JSON Schema 的取值范围**，
@@ -444,3 +444,36 @@ $env:PYTHONPATH="$w\src"
 - 仍存在的客观限制：CoinDesk 的 RSS 出口按 IP 限流，连续跑 `doctor` / `paper` / `decide`
   会偶发 429，表现为某个源这一轮没有新闻（其余源照常）。bot 的新闻频率是每个决策周期一次
   （本机 900 s），正常节奏不会触发；已按用户拍板补入 decrypt / theblock 两个冗余源兜底。
+
+---
+
+# 复审发现与修复（2026-12-12，本轮）
+
+对 `origin/main..HEAD` 的四个提交做了一次只读深度复审，查出 4 条缺陷并全部修复。
+四条都**不是**新增代码引入的，而是既有逻辑在本次改动（打开 `intel.enabled`、接上 4 个源、
+把旧字段换成新字段）之后才真正暴露或真正生效。
+
+| 编号 | 严重度 | 缺陷 | 触发 | 修复 | 回归用例 |
+| --- | --- | --- | --- | --- | --- |
+| F1 | 高 | 新闻摘要在第一次抓取成功后**永不刷新** | `app.py::_refresh_news` 的刷新判据是 `if self._news_items or (now - self._news_fetched_at) < NEWS_REFRESH_S`：缓存非空时恒真，`collect()` 永远不会再被调用。实测跨 2 小时 3 次调用只触发 1 次抓取 | 判据改为**只看时间戳**：`if (now - self._news_fetched_at) < NEWS_REFRESH_S: return self._news_items`。刷新频率仍由 `NEWS_REFRESH_S=60` 与决策节奏（900 s）约束，不会产生高频请求 | `tests/test_fix_intel_feeds.py::test_the_news_digest_is_refreshed_after_the_refresh_interval`、`::test_the_news_digest_is_refetched_after_a_failed_round` |
+| F2 | 高 | 旧字段 `suggested_position_pct` 在实时解析与回放路径上语义**差 100 倍** | 实时路径 `llm/schema.py::_parse_position_percent` 按百分比原样取用（legacy `0.10` → `0.1%`），回放路径 `strategy/grok_strategy.py::_normalize_position` 按「`≤1.0` 是分数」换算（legacy `0.10` → `10%`）。同一个数值，两条路径给出差 100 倍的仓位 | 新增公开函数 `llm/schema.py::legacy_position_to_percent`：**`≤1.0` 按旧契约的分数（×100），`>1.0` 按已是百分比**，夹在 `[0, 100]`。实时解析与回放**共用这一个函数**，从结构上消除两条路径再次漂移的可能 | `tests/test_fix_position_percent.py::test_the_live_parser_and_the_replay_agree_on_the_legacy_key`、`::test_legacy_fraction_is_read_as_a_fraction_of_the_bankroll` |
+| F3 | 中 | token 预算告警标志不随交易日重置 | `app.py::_maybe_reset_budget` 只调 `grok.reset_daily_budget()`，没复位 `_budget_warned` / `_budget_exhausted_reported` → 第 2 天起「预算不足」警告与「预算耗尽」告警**永久静默** | 在跨日分支里复位两个标志（告警属于交易日，不属于进程） | `tests/test_regressions.py::test_the_budget_alerts_are_armed_again_on_a_new_day`、`::test_the_budget_warning_fires_again_on_the_second_day` |
+| F4 | 低 | doctor 探活只看 HTTP 状态码 | `app.py::doctor` 任何 200 都报 `ok=True`。实测「200 + 拦截页」→ 解析器出 0 条，doctor 却报健康，模型上下文里其实没有新闻 | 探活改用**生产解析器** `intel/news.py::parse_rss`：解析到条目 → `ok=True` 并在 detail 里给出条数；0 条 → `ok=False` + 「no parsable item (challenge page or empty feed)」，按 `critical=False` 进 `warnings`，**不翻转**整体 `ok` 与退出码 | `tests/test_fix_intel_feeds.py::test_doctor_reports_a_challenge_page_as_a_warning`、`::test_doctor_reports_the_number_of_parsed_items` |
+
+> F2 的取舍说明：旧 key 保留「`>1.0` 就是百分比」的分支，是为了兼容模型**用旧字段名回答百分比**
+> 的情况（实测模型确实这么答过）。旧契约的分数（`≤1.0`）按分数换算。两个时代的数值都不会被
+> 放大或缩小 100 倍。
+
+## 本轮实测（CPython 3.11.15）
+
+- `pytest -q`：全绿，**461 passed / 0 failed**（上一轮为 453）。
+- `scripts/verify.py`：退出码 0，`tests: 461 passed, 0 failed, 0 errors, 0 skipped`；
+  仿真输出 SHA-256 前缀 `0c6df5c0cbb9f7b8`（与上一轮**一致** —— F1/F3/F4 不进入仿真路径，
+  F2 的换算在仿真的合成数据里不触发）。
+- `grokbot doctor`：退出码 0，四个源现在报的是**条数**而不是只有字节数：
+  `feed-cointelegraph.com: HTTP 200, 52705 bytes, 30 item(s)`、
+  `feed-coindesk.com: HTTP 200, 27782 bytes, 25 item(s)`、
+  `feed-decrypt.co: HTTP 200, 42034 bytes, 37 item(s)`、
+  `feed-theblock.co: HTTP 200, 34187 bytes, 20 item(s)`。
+- `grokbot paper --duration 45`：退出码 0，`decisions=2`、`degraded_decisions=0`、
+  `orders_submitted=2`、`risk_blocks=0`、`llm_tokens=27061/2000000`、`intel_feeds=4`。

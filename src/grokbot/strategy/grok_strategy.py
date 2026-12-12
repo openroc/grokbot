@@ -28,6 +28,7 @@ from ..decision import DecisionEngine, SnapshotBuilder, screen_decision
 from ..llm.schema import DecisionError, TradingDecision
 from ..llm.schema import LEGACY_POSITION_KEY as LEGACY_POSITION_KEY
 from ..llm.schema import MAX_POSITION_PERCENT as MAX_POSITION_PERCENT
+from ..llm.schema import legacy_position_to_percent
 from ..logging_setup import get_logger
 from ..models import MarketSnapshot, OrderBook, Portfolio
 from .base import Action, Signal, Strategy, StrategyContext
@@ -193,10 +194,10 @@ def _normalize_position(payload: Mapping[str, Any]) -> dict[str, Any]:
     They are converted here, so replaying them reproduces the position size
     that was recorded instead of a hundred times smaller one.
 
-    A legacy value above ``1.0`` cannot come from the old schema, so it is
-    read as a percentage - that is how the percent contract interprets the
-    legacy key, and it keeps a row from either era from being inflated by
-    a hundred times on replay.
+    The conversion is the very same one the live parser uses
+    (:func:`grokbot.llm.schema.legacy_position_to_percent`), so a payload
+    cannot mean one thing when it is traded and another thing when it is
+    replayed.
     """
     data = dict(payload)
     if "position_percent" in data:
@@ -209,12 +210,7 @@ def _normalize_position(payload: Mapping[str, Any]) -> dict[str, Any]:
     except (TypeError, ValueError):
         return data
     data.pop(LEGACY_POSITION_KEY, None)
-    if value <= 1.0:
-        # Old era: the value was a fraction of the bankroll.
-        data["position_percent"] = max(0.0, min(1.0, value)) * 100.0
-    else:
-        # Percent era: the value already is a percentage of the bankroll.
-        data["position_percent"] = min(MAX_POSITION_PERCENT, value)
+    data["position_percent"] = legacy_position_to_percent(value)
     return data
 
 

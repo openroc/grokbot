@@ -51,7 +51,7 @@ from .execution.engine import ExecutionEngine, ExecutionResult
 from .execution.live import LiveBroker
 from .execution.paper import PaperBroker
 from .http import ResilientSession, build_session, redact_url
-from .intel.news import NewsAggregator, NewsItem, RssNewsSource
+from .intel.news import NewsAggregator, NewsItem, RssNewsSource, parse_rss
 from .intel.sentiment import SentimentAggregator
 from .killswitch import read_state as read_kill_switch
 from .llm.grok import GrokClient
@@ -407,11 +407,17 @@ class TradingApp:
 
     # -- news ---------------------------------------------------------------
     def _refresh_news(self) -> list[NewsItem]:
-        """Refresh the news digest at most every :data:`NEWS_REFRESH_S` seconds."""
+        """Refresh the news digest at most every :data:`NEWS_REFRESH_S` seconds.
+
+        The digest is refreshed **by time**, not by whether it happens to be
+        empty: a non-empty cache used to short-circuit the whole check, so the
+        first successful collection froze the news for the entire lifetime of
+        the process - new articles never reached the model again.
+        """
         if not self.settings.intel.enabled:
             return []
         now = time.monotonic()
-        if self._news_items or (now - self._news_fetched_at) < NEWS_REFRESH_S:
+        if (now - self._news_fetched_at) < NEWS_REFRESH_S:
             return self._news_items
         self._news_fetched_at = now
         try:
@@ -1004,6 +1010,11 @@ class TradingApp:
         if today == self._budget_day:
             return
         self._budget_day = today
+        # The alert flags belong to a trading day as well: without this reset
+        # the "budget running low" warning and the "budget exhausted" alert
+        # would fire on the first day only and stay silent on every later day.
+        self._budget_warned = False
+        self._budget_exhausted_reported = False
         if self.grok is None:
             return
         try:
@@ -1293,11 +1304,28 @@ def doctor(settings: Settings, *, check_network: bool = True) -> dict[str, Any]:
                 name = _feed_name(url, index)
                 try:
                     response = news_session.get(url)
-                    add(
-                        f"feed-{name}",
-                        True,
-                        f"HTTP {response.status_code}, {len(response.text)} bytes",
+                    # The probe must use the *production* parser: a site that
+                    # answers 200 with a challenge page (Cloudflare, a bot
+                    # check) is reachable but useless, and reporting it as a
+                    # healthy feed would hide an empty model context.
+                    items = parse_rss(
+                        response.text, source=name, symbols=list(settings.symbols)
                     )
+                    if items:
+                        add(
+                            f"feed-{name}",
+                            True,
+                            f"HTTP {response.status_code}, {len(response.text)} bytes, "
+                            f"{len(items)} item(s)",
+                        )
+                    else:
+                        add(
+                            f"feed-{name}",
+                            False,
+                            f"HTTP {response.status_code}, {len(response.text)} bytes, "
+                            "but no parsable item (challenge page or empty feed)",
+                            critical=False,
+                        )
                 except Exception as exc:  # noqa: BLE001 - a broken feed must not break doctor
                     add(
                         f"feed-{name}",

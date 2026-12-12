@@ -52,7 +52,11 @@ grokbot doctor
 `intel.enabled` 为真且配了 feed 时，还会逐个探活每个源，检查项形如
 `feed-cointelegraph.com`（源名取 URL 主机名）。探活走的是**新闻专用路由**
 （`intel.proxy`，未配置则继承 `network.proxy`）、超时取 `intel.request_timeout_s`、
-不重试，与交易循环里抓新闻用的传输完全一致。**单个 feed 失败只进 `warnings`**，
+不重试，与交易循环里抓新闻用的传输完全一致。探活**不只看状态码**，还会用生产解析器
+把正文解析一遍，检查项会给出条数（例如
+`HTTP 200, 52705 bytes, 30 item(s)`）；「200 但正文是拦截页 / 空 feed」会被判为
+该项失败（`no parsable item`），因为模型上下文里其实没有这个源的内容。
+**单个 feed 失败只进 `warnings`**，
 不影响整体 `ok` 与退出码——一个新闻源挂掉不应该让交易所、模型或风控网关跟着判失败。
 `doctor` 的输出里 `warnings: [...]` 列出失败的源名。
 

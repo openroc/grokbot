@@ -122,14 +122,39 @@ def _parse_confidence(value: Any) -> float:
     return number / 100.0
 
 
+def legacy_position_to_percent(value: float) -> float:
+    """Convert a legacy ``suggested_position_pct`` value to the percent contract.
+
+    The legacy field carried a **fraction** of the bankroll (``0.1`` = 10%),
+    because the old schema capped it at ``1.0``.  A value above ``1.0`` cannot
+    come from that era, so it is read as a percentage already (``3`` = 3%).
+
+    This is the single conversion used by **both** the live parser and the
+    replay of recorded audit rows, so a payload cannot mean one thing live and
+    another thing hundred times larger (or smaller) on replay.
+
+    Args:
+        value: The raw legacy value.
+
+    Returns:
+        The position size as a percentage of the bankroll in ``[0, 100]``.
+    """
+    number = float(value)
+    if number <= 1.0:
+        # Old era: a fraction of the bankroll.
+        return max(0.0, min(1.0, number)) * 100.0
+    # Percent era: the value already is a percentage of the bankroll.
+    return min(MAX_POSITION_PERCENT, number)
+
+
 def _parse_position_percent(data: Mapping[str, Any]) -> float:
     """Read the requested position size as a percentage of the bankroll.
 
     The wire contract is a **percentage** (``3`` means 3% of the bankroll).
-    The legacy key ``suggested_position_pct`` carried a *fraction*; it is
-    still accepted, but it is read as a percentage as well - the gateway
-    does not enforce the JSON schema, so the model may keep answering with
-    the old key and dropping the proposal would lose a valid signal.
+    The legacy key ``suggested_position_pct`` is still accepted and converted
+    with :func:`legacy_position_to_percent` - the gateway does not enforce the
+    JSON schema, so the model may keep answering with the old key and
+    dropping the proposal would lose a valid signal.
     """
     if "position_percent" in data:
         return _require_number(
@@ -139,11 +164,13 @@ def _parse_position_percent(data: Mapping[str, Any]) -> float:
         value = _require_number(
             data[LEGACY_POSITION_KEY], LEGACY_POSITION_KEY, low=0.0, high=MAX_POSITION_PERCENT
         )
+        percent = legacy_position_to_percent(value)
         logger.warning(
-            "proposal used the deprecated %s field; it is read as a percentage of the bankroll",
+            "proposal used the deprecated %s field; it is read as %.4g%% of the bankroll",
             LEGACY_POSITION_KEY,
+            percent,
         )
-        return value
+        return percent
     return 0.0
 
 
@@ -385,6 +412,7 @@ __all__ = [
     "LEGACY_POSITION_KEY",
     "MAX_POSITION_PERCENT",
     "MAX_CONFIDENCE_PERCENT",
+    "legacy_position_to_percent",
     "build_response_format",
     "estimate_tokens",
     "strip_reasoning",

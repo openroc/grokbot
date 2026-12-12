@@ -566,6 +566,65 @@ def test_daily_token_budget_is_reset_on_a_new_day(app_settings):
     assert grok.resets == 1
 
 
+def test_the_budget_alerts_are_armed_again_on_a_new_day(app_settings):
+    """The budget warning must not stay silent after the first trading day.
+
+    The two alert flags belong to a trading day: without a reset the
+    "running low" warning and the "exhausted" alert fire on day one only
+    and every later day is silent.
+    """
+
+    class FakeGrok:
+        def __init__(self):
+            self.resets = 0
+            self.stats = {"total_tokens": 0}
+
+        def reset_daily_budget(self):
+            self.resets += 1
+
+    app = build_app(app_settings)
+    app.grok = FakeGrok()
+    # Both alerts already fired on the previous day.
+    app._budget_warned = True
+    app._budget_exhausted_reported = True
+    app._budget_day = app._budget_day - timedelta(days=1)
+
+    app._maybe_reset_budget()
+
+    assert app._budget_warned is False
+    assert app._budget_exhausted_reported is False
+
+
+def test_the_budget_warning_fires_again_on_the_second_day(app_settings):
+    """A low budget on the second day must warn again, not stay silent."""
+
+    class FakeGrok:
+        def __init__(self):
+            self.resets = 0
+            self.stats = {"total_tokens": 0}
+
+        def reset_daily_budget(self):
+            self.resets += 1
+
+    app = build_app(app_settings)
+    app.grok = FakeGrok()
+    app_settings.grok.daily_token_budget = 1000
+    warnings: list[str] = []
+    app._notify = lambda kind, message, **kwargs: warnings.append(message)  # type: ignore[method-assign]
+
+    # Day one: the budget runs low and the operator is warned once.
+    app.grok.stats["total_tokens"] = 900
+    app._check_token_budget()
+    assert len(warnings) == 1
+    assert app._budget_warned is True
+
+    # Day two: the very same state must warn again.
+    app._budget_day = app._budget_day - timedelta(days=1)
+    app._maybe_reset_budget()
+    app._check_token_budget()
+    assert len(warnings) == 2
+
+
 def test_grok_sentiment_falls_back_to_the_local_scorer(app_settings):
     class BrokenGrok:
         def sentiment_summary(self, items, symbol):

@@ -114,8 +114,10 @@ grok:
 > 实测模型曾回答 `suggested_position_pct: 3.0`（意为 3%），而旧 Schema 要求
 > `[0,1]` 的分数，于是这条有效提议被判非法、静默降级为 `DEGRADED`。
 >
-> 旧字段名 `suggested_position_pct` 仍然被解析器接受，并**按百分比读取**
-> （模型若继续使用旧名字，不会丢提议），同时打一条 WARNING 日志。
+> 旧字段名 `suggested_position_pct` 仍然被解析器接受（模型若继续使用旧名字，不会丢提议），
+> 同时打一条 WARNING 日志。它的读法与旧契约一致：**`≤1` 按分数**（`0.1` = 10%），
+> **`>1` 按百分比**（`3` = 3%）。换算由 `llm/schema.py::legacy_position_to_percent`
+> 统一完成，实时解析与回放共用同一个函数。
 
 > **置信度字段允许模型用百分比回答。**
 > 契约是分数（`0.62` = 62%），但实测模型曾回答 `confidence: 45`（意为 45%），
@@ -123,7 +125,8 @@ grok:
 > 现在解析器接受 `0 ~ 100`：`≤1` 按分数原样使用，`>1` 按百分比除以 100
 > （`45` → `0.45`）并打一条 WARNING。`TradingDecision.confidence` 内部始终是
 > `0~1` 的分数，下游（`risk.min_confidence` 比较、信号、审计回放）不受影响。
-> 唯一的例外仍是仓位字段：`position_percent` 恒按百分比解释，不做分数兜底。
+> 唯一的例外仍是新仓位字段：`position_percent` 恒按百分比解释，不做分数兜底
+> （只有旧字段 `suggested_position_pct` 保留分数兜底，见上）。
 
 > **可空字段用 `anyOf` 而不是 `"type": ["number", "null"]`。**
 > 部分 OpenAI 兼容网关（oneapi → MiniMax 等）会拒绝联合 `type` 数组并返回
@@ -139,8 +142,8 @@ grok:
 - `action` 大小写不敏感解析；未知动作 → `DecisionError`。
 - `confidence` 必须是 `[0,100]` 内的数字（bool 不算数字）；`>1` 按百分比换算成分数
   （`45` → `0.45`）并记 WARNING。
-- `position_percent` 必须是 `[0,100]` 内的数字；旧字段 `suggested_position_pct` 按
-  百分比读取并记 WARNING。
+- `position_percent` 必须是 `[0,100]` 内的数字且恒按百分比解释；旧字段
+  `suggested_position_pct` 按旧契约读取（`≤1` 是分数、`>1` 是百分比）并记 WARNING。
 - `stop_loss` / `take_profit` 为 `null` 或严格正数。
 - `rationale` / `time_horizon` 必须是字符串。
 
@@ -328,7 +331,8 @@ weight = clamp(position_percent / 100.0, 0.0, 1.0)
 
 > 旧版本的审计行（`suggested_position_pct` = 分数）在回放时会被换算成百分比
 > （`strategy/grok_strategy.py::_normalize_position`），所以回放出来的仓位与当时一致，
-> 不会变成原来的百分之一。
+> 不会变成原来的百分之一。该换算与实时解析共用 `llm/schema.py::legacy_position_to_percent`，
+> 同一个数值在两条路径上不会解释成差 100 倍的两种仓位。
 
 通过后生成 `Signal`：
 

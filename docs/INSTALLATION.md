@@ -62,7 +62,7 @@ pip install -e ".[dev]"
 
 ```bash
 grokbot --help
-python -m pytest -q        # 453 个用例
+python -m pytest -q        # 461 个用例
 ```
 
 ---

@@ -175,9 +175,25 @@ def test_a_socks5_route_resolves_the_host_name_locally():
 
 # -- the doctor feed probe --------------------------------------------------
 
+#: A minimal but *valid* RSS document: the doctor probe parses the body with
+#: the production parser, so a well formed feed has to be served here.
+FEED_BODY = (
+    '<?xml version="1.0" encoding="UTF-8"?>'
+    '<rss version="2.0"><channel><title>Example</title>'
+    "<item><title>Bitcoin pushes higher</title>"
+    "<link>https://example.test/btc-1</link>"
+    "<guid>https://example.test/btc-1</guid>"
+    "<pubDate>Mon, 08 Dec 2026 10:00:00 GMT</pubDate>"
+    "<description>BTC news</description></item>"
+    "</channel></rss>"
+)
+
+#: What a bot check looks like: HTTP 200, but not a feed at all.
+CHALLENGE_BODY = "<html><head><title>Just a moment...</title></head><body/></html>"
+
 
 class _FakeResponse:
-    def __init__(self, status_code: int = 200, text: str = "<rss/>") -> None:
+    def __init__(self, status_code: int = 200, text: str = FEED_BODY) -> None:
         self.status_code = status_code
         self.text = text
 
@@ -362,6 +378,99 @@ def test_doctor_does_not_report_a_route_when_the_news_layer_is_off(
 
     names = [c["name"] for c in report["checks"]]
     assert "intel-route" not in names
+
+
+def test_doctor_reports_a_challenge_page_as_a_warning(settings, monkeypatch, tmp_path):
+    """HTTP 200 with a bot check is reachable but useless - it must not be "ok"."""
+    settings.intel.enabled = True
+    settings.intel.feeds = [FEEDS[0]]
+    _FEED_BEHAVIOUR[FEEDS[0]] = _FakeResponse(200, CHALLENGE_BODY)
+
+    report = _doctor(settings, monkeypatch, tmp_path)
+
+    check = next(c for c in report["checks"] if c["name"] == "feed-cointelegraph.com")
+    assert check["ok"] is False
+    assert "no parsable item" in check["detail"]
+    assert report["warnings"] == ["feed-cointelegraph.com"]
+    assert report["ok"] is True
+
+
+def test_doctor_reports_the_number_of_parsed_items(settings, monkeypatch, tmp_path):
+    settings.intel.enabled = True
+    settings.intel.feeds = [FEEDS[0]]
+
+    report = _doctor(settings, monkeypatch, tmp_path)
+
+    check = next(c for c in report["checks"] if c["name"] == "feed-cointelegraph.com")
+    assert check["ok"] is True
+    assert "1 item(s)" in check["detail"]
+
+
+# -- the news digest is refreshed, not frozen --------------------------------
+
+
+def test_the_news_digest_is_refreshed_after_the_refresh_interval(
+    settings, monkeypatch, tmp_path
+):
+    """A successful fetch must not freeze the digest for the whole process."""
+    settings.intel.enabled = True
+    settings.intel.feeds = list(FEEDS)
+    app = _make_app(settings, tmp_path)
+
+    calls = {"n": 0}
+
+    class _CountingNews:
+        def collect(self):
+            calls["n"] += 1
+            return [object()]
+
+        def relevant(self, items, symbol):
+            return items
+
+    app.news = _CountingNews()
+
+    clock = {"t": 1000.0}
+    monkeypatch.setattr(app_module.time, "monotonic", lambda: clock["t"])
+
+    app._refresh_news()
+    assert calls["n"] == 1
+
+    # Inside the refresh interval the cached digest is reused ...
+    clock["t"] += app_module.NEWS_REFRESH_S / 2
+    app._refresh_news()
+    assert calls["n"] == 1
+
+    # ... but a non-empty cache must not stop the next refresh.
+    clock["t"] += app_module.NEWS_REFRESH_S
+    app._refresh_news()
+    assert calls["n"] == 2
+
+
+def test_the_news_digest_is_refetched_after_a_failed_round(settings, monkeypatch, tmp_path):
+    """A failed round must not block the retry."""
+    settings.intel.enabled = True
+    settings.intel.feeds = list(FEEDS)
+    app = _make_app(settings, tmp_path)
+
+    calls = {"n": 0}
+
+    class _FailingNews:
+        def collect(self):
+            calls["n"] += 1
+            raise RuntimeError("feed is down")
+
+        def relevant(self, items, symbol):
+            return items
+
+    app.news = _FailingNews()
+
+    clock = {"t": 1000.0}
+    monkeypatch.setattr(app_module.time, "monotonic", lambda: clock["t"])
+
+    assert app._refresh_news() == []
+    clock["t"] += app_module.NEWS_REFRESH_S
+    assert app._refresh_news() == []
+    assert calls["n"] == 2
 
 
 # -- the status reports the feed count --------------------------------------

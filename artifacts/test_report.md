@@ -1,6 +1,6 @@
 # grokbot verification report
 
-- Generated: `2026-12-12T14:27:03+00:00`
+- Generated: `2026-12-12T15:52:29+00:00`
 - Python: `3.11.15`
 - Platform: `Windows 10 (AMD64)`
 - Command: `python scripts/verify.py`
@@ -10,12 +10,12 @@
 | metric | value |
 | --- | --- |
 | exit code | 0 |
-| tests collected | 453 |
-| passed | 453 |
+| tests collected | 461 |
+| passed | 461 |
 | failed | 0 |
 | errors | 0 |
 | skipped | 0 |
-| duration | 7.52 s |
+| duration | 7.474 s |
 
 ### Test files
 
@@ -32,13 +32,13 @@
 | `tests/test_features.py` | 10/10 passed | |
 | `tests/test_fix_confidence_percent.py` | 12/12 passed | |
 | `tests/test_fix_context_sizing.py` | 14/14 passed | |
-| `tests/test_fix_intel_feeds.py` | 29/29 passed | |
+| `tests/test_fix_intel_feeds.py` | 33/33 passed | |
 | `tests/test_fix_intel_triggers.py` | 11/11 passed | |
 | `tests/test_fix_killswitch.py` | 7/7 passed | |
 | `tests/test_fix_llm_http.py` | 36/36 passed | |
 | `tests/test_fix_min_order_notional.py` | 15/15 passed | |
 | `tests/test_fix_monitoring_models.py` | 7/7 passed | |
-| `tests/test_fix_position_percent.py` | 13/13 passed | |
+| `tests/test_fix_position_percent.py` | 15/15 passed | |
 | `tests/test_fix_reducing_orders.py` | 5/5 passed | |
 | `tests/test_guards.py` | 12/12 passed | |
 | `tests/test_http.py` | 9/9 passed | |
@@ -51,7 +51,7 @@
 | `tests/test_monitoring.py` | 4/4 passed | |
 | `tests/test_paper_broker.py` | 8/8 passed | |
 | `tests/test_proxy_env.py` | 26/26 passed | |
-| `tests/test_regressions.py` | 27/27 passed | |
+| `tests/test_regressions.py` | 29/29 passed | |
 | `tests/test_replay.py` | 9/9 passed | |
 | `tests/test_risk.py` | 13/13 passed | |
 | `tests/test_simulation.py` | 11/11 passed | |

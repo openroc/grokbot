@@ -9,7 +9,7 @@
 
 | 已验证 | 未验证 |
 | --- | --- |
-| 453 个单元测试全部通过 | **与 `api.x.ai` 官方端点的真实连通性**（当前走 OpenAI 兼容网关） |
+| 461 个单元测试全部通过 | **与 `api.x.ai` 官方端点的真实连通性**（当前走 OpenAI 兼容网关） |
 | 4 个合成场景仿真可复现 | **真实交易所的成交、撤单、部分成交行为** |
 | 相同种子产生逐字节一致的输出 | **`live` 端到端真实下单**（`paper` 已跑通，未真实下单） |
 | 外部依赖路径由假 transport / 假 session 覆盖 | 真实 API key 下的模型输出质量 |
@@ -33,10 +33,10 @@
 python -m pytest -q
 ```
 
-当前 **453 个用例**全部通过（约 6 秒）。
+当前 **461 个用例**全部通过（约 8 秒）。
 
 ```
-453 passed
+461 passed
 ```
 
 > **不装包也能跑**：`pyproject.toml` 里 `pythonpath = ["src"]`，pytest 会自己把
@@ -298,7 +298,7 @@ python scripts/verify.py
 
 | 解释器 | 结果 |
 | --- | --- |
-| CPython 3.11.15（本轮实测） | **453 passed**，`scripts/verify.py` 退出码 `0`，仿真输出 SHA-256 前缀 `0c6df5c0cbb9f7b8` |
+| CPython 3.11.15（本轮实测） | **461 passed**，`scripts/verify.py` 退出码 `0`，仿真输出 SHA-256 前缀 `0c6df5c0cbb9f7b8` |
 | CPython 3.12.13（上一轮基线，未在本轮重跑） | **363 passed**，`scripts/verify.py` 退出码 `0`，仿真输出 SHA-256 前缀 `03a00ce0fca54d71` |
 
 两个版本的 `metrics` 与 `risk_blocks` 数值完全一致（见第 3 节的说明）。

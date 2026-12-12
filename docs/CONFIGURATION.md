@@ -303,7 +303,12 @@ grok:
 > 因为浏览器走的是代理的远端解析。`grokbot doctor` 的 `intel-route` 检查项会指出这一点：
 > 路由是 `socks5://` 时该项 `ok: false` 并计入 `warnings`，提示改用 `socks5h://`。
 
-> **`doctor` 会逐个探活 feed**：失败的 feed 记入 `warnings`（**不**影响整体 `ok`
+> **`doctor` 会逐个探活 feed**：探活不只看 HTTP 状态码，还用**生产解析器**
+> （`intel/news.py::parse_rss`）把正文解析一遍，因此「HTTP 200 但正文是拦截页」
+> 不会再被报成健康源。检查项形如
+> `feed-cointelegraph.com: HTTP 200, 52705 bytes, 30 item(s)`；
+> 解析出 0 条时该项 `ok: false`（提示 challenge page 或空 feed），
+> 失败的 feed 记入 `warnings`（**不**影响整体 `ok`
 > 与退出码），因为一个新闻源挂掉不应该让交易所、模型或风控网关跟着判失败。
 > 源名取 URL 的主机名（去掉 `www.`），例如 `feed-cointelegraph.com`。
 

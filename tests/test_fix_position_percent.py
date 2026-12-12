@@ -121,6 +121,7 @@ def test_percent_roundtrip_keeps_the_value():
 
 # -- the model may still use the legacy key ---------------------------------
 def test_legacy_key_is_read_as_a_percentage():
+    """A legacy value above 1.0 cannot come from the old schema: it is a percent."""
     payload = _proposal()
     payload.pop("position_percent")
     payload["suggested_position_pct"] = 3.0
@@ -128,6 +129,47 @@ def test_legacy_key_is_read_as_a_percentage():
     decision = TradingDecision.from_dict(payload)
     assert decision.position_percent == 3.0
     assert screen_decision(decision, _snapshot(), _risk()).size_weight == pytest.approx(0.03)
+
+
+def test_legacy_fraction_is_read_as_a_fraction_of_the_bankroll():
+    """The old contract stored a fraction: 0.1 means 10%, not 0.1%.
+
+    The legacy key is converted with the same rule the replay uses, so a
+    proposal that is traded and a proposal that is replayed mean the same.
+    """
+    payload = _proposal()
+    payload.pop("position_percent")
+    payload["suggested_position_pct"] = 0.1
+
+    decision = TradingDecision.from_dict(payload)
+    assert decision.position_percent == 10.0
+    assert screen_decision(decision, _snapshot(), _risk()).size_weight == pytest.approx(0.1)
+
+
+def test_the_live_parser_and_the_replay_agree_on_the_legacy_key():
+    """The same payload must not mean two different sizes."""
+    for legacy in (0.1, 3.0):
+        payload = {
+            "action": "BUY",
+            "symbol": "BTCUSDT",
+            "confidence": 0.8,
+            "suggested_position_pct": legacy,
+            "stop_loss": 39.0,
+            "take_profit": 48.0,
+            "rationale": "breakout",
+            "time_horizon": "4h",
+        }
+        live = TradingDecision.from_dict(dict(payload))
+        strategy = RecordedDecisionStrategy.from_audit_rows(
+            [{"symbol": "BTCUSDT", "raw_response": json.dumps(payload)}]
+        )
+        replayed = strategy.on_book(
+            StrategyContext(
+                book=make_book("BTCUSDT", bid="40", ask="41"),
+                portfolio=Portfolio(),
+            )
+        )
+        assert live.position_percent == pytest.approx(replayed.size_weight * 100.0)
 
 
 def test_legacy_key_is_logged(caplog):
