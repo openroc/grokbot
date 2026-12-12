@@ -278,7 +278,7 @@ grok:
 | --- | --- | --- | --- |
 | `enabled` | `true` | — | 是否启用新闻抓取 |
 | `feeds` | `[]` | — | RSS 源列表 |
-| `lookback_minutes` | `120` | `> 0` | 回看窗口 |
+| `lookback_minutes` | `120` | `> 0` | 回看窗口（**出厂配置 1440**，见下） |
 | `max_items` | `20` | `> 0` | 最多保留条数 |
 | `request_timeout_s` | `10.0` | `> 0` | 抓取超时 |
 | `use_grok_sentiment` | `false` | — | 是否用模型做情绪打分（默认用词典） |
@@ -287,6 +287,11 @@ grok:
 
 > `feeds: []` 时，**模型看不到任何新闻与情绪**（快照里的 `news` / `sentiment` 为空），
 > 即使 `enabled: true` 也一样。`grokbot doctor` 会明确提示这一点。
+
+> **`lookback_minutes` 出厂配置是 1440（24 h），类默认值仍是 120（2 h）**：低频源（decrypt、theblock）
+> 一天只更新几次，2 小时的窗口会把它们的条目全部滤掉——实测四个源共抓到 60 条原始新闻，
+> 120 分钟窗口下只剩 **1 条**进模型上下文，1440 分钟下是 **11 条**。
+> 真正进模型的条数仍由 `max_items`（默认 20）封顶，所以放宽窗口不会撑大模型输入。
 
 > **`proxy` 为什么独立于 `network.proxy`**：模型网关通常在局域网内、**不能**走代理，
 > 而新闻站点可能**只能**走代理。`intel.proxy` 给新闻单独一条路由，
@@ -477,7 +482,9 @@ intel:
   feeds:
     - "https://cointelegraph.com/rss"
     - "https://www.coindesk.com/arc/outboundfeeds/rss/"
-  lookback_minutes: 120
+    - "https://decrypt.co/feed"
+    - "https://theblock.co/rss.xml"
+  lookback_minutes: 1440
   max_items: 20
   request_timeout_s: 10.0
   use_grok_sentiment: false

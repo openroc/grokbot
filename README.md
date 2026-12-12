@@ -308,9 +308,10 @@ See [`docs/TESTING.md`](docs/TESTING.md).
   reports `llm_tokens`, `llm_token_budget` and `llm_tokens_remaining`, the
   `grokbot doctor` `token-budget` check shows the configured budget, a warning
   is raised below 20%, and the run degrades to HOLD once the budget is exhausted.
-- **News and sentiment are enabled with two RSS feeds.** `intel.enabled=true` and
-  `intel.feeds` lists CoinDesk and Cointelegraph, so the model sees headlines and a
-  sentiment summary in every decision. The feeds may use their own route:
+- **News and sentiment are enabled with four RSS feeds.** `intel.enabled=true` and
+  `intel.feeds` lists CoinDesk and Cointelegraph — the two sources the operator picked —
+  plus Decrypt and The Block as redundancy, so the model sees headlines and a
+  sentiment summary in every decision even when one source is rate limited. The feeds may use their own route:
   `intel.proxy` (or `GROKBOT_INTEL_PROXY`) is independent of `network.proxy` and of
   `grok.proxy`, because a model gateway inside the LAN must not go through an outbound
   proxy while a news site may require one. `grokbot doctor` probes every configured

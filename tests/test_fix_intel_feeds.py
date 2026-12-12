@@ -386,7 +386,7 @@ def test_status_separates_the_switch_from_the_feed_count(settings, tmp_path):
 
 # -- the shipped configuration ----------------------------------------------
 
-def test_shipped_configuration_enables_two_news_feeds():
+def test_shipped_configuration_enables_the_news_feeds():
     from pathlib import Path
 
     import yaml
@@ -395,6 +395,21 @@ def test_shipped_configuration_enables_two_news_feeds():
     raw = yaml.safe_load(config_path.read_text(encoding="utf-8"))
     intel = raw["intel"]
     assert intel["enabled"] is True
-    assert len(intel["feeds"]) == 2
+    assert len(intel["feeds"]) == 4
     assert any("cointelegraph" in url for url in intel["feeds"])
     assert any("coindesk" in url for url in intel["feeds"])
+    # The redundant sources keep the news context alive when the rate limited
+    # CoinDesk feed drops out of a round.
+    assert any("decrypt.co" in url for url in intel["feeds"])
+    assert any("theblock.co" in url for url in intel["feeds"])
+
+
+def test_shipped_configuration_uses_a_lookback_that_keeps_the_slow_sources():
+    """A 2 h window empties the context: the slow sources publish a few times a day."""
+    from pathlib import Path
+
+    import yaml
+
+    config_path = Path(__file__).resolve().parents[1] / "config" / "config.yaml"
+    raw = yaml.safe_load(config_path.read_text(encoding="utf-8"))
+    assert raw["intel"]["lookback_minutes"] == 1440

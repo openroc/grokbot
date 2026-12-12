@@ -115,10 +115,18 @@ triggers:
 # -- news / sentiment --------------------------------------------------------
 intel:
   enabled: true
+  # Four RSS sources: the two the operator picked (CoinDesk, Cointelegraph) plus
+  # two redundant ones.  The CoinDesk feed is rate limited per exit IP, so a
+  # single source must not be able to empty the model's news context.
   feeds:
     - "https://cointelegraph.com/rss"
     - "https://www.coindesk.com/arc/outboundfeeds/rss/"
-  lookback_minutes: 120
+    - "https://decrypt.co/feed"
+    - "https://theblock.co/rss.xml"
+  # 24 h lookback: the low frequency sources (decrypt, theblock) publish a few
+  # times a day, so a 2 h window emptied the news context again and again.
+  # `max_items` still caps what the model actually sees.
+  lookback_minutes: 1440
   max_items: 20
   request_timeout_s: 10.0
   use_grok_sentiment: false

@@ -352,7 +352,7 @@ $env:PYTHONPATH="$w\src"
 
 - **28 条缺陷已逐条修复**，回归用例分布在 `tests/test_regressions.py`（27 条核心行为）、
   `tests/test_fix_*.py`、`tests/test_simulation.py` 等文件中；当前 `scripts/verify.py`
-  全量通过（452 个用例，退出码 0）。
+  全量通过（453 个用例，退出码 0）。
   > 本轮没有重新逐条复现原始复现步骤；该结论来自代码改动本身与上述回归用例。
 - 随后在**真实联网运行**（`grokbot paper`）中又暴露了两个此前未发现的
   **模型字段单位契约缺陷**，同样已修复并加回归用例：
@@ -385,7 +385,7 @@ $env:PYTHONPATH="$w\src"
 
 | 变更 | 内容 | 回归用例 |
 | --- | --- | --- |
-| 源清单落地 | `config/config.yaml` 的 `intel.feeds` 写入 CoinDesk 与 Cointelegraph 两个 RSS 地址 | `tests/test_fix_intel_feeds.py::test_shipped_configuration_enables_two_news_feeds` |
+| 源清单落地 | `config/config.yaml` 的 `intel.feeds` 写入 CoinDesk 与 Cointelegraph 两个 RSS 地址 | `tests/test_fix_intel_feeds.py::test_shipped_configuration_enables_the_news_feeds` |
 | 新闻独立路由 | 新增 `intel.proxy`（可用 `GROKBOT_INTEL_PROXY` 覆盖），与 `network.proxy` / `grok.proxy` 分开：模型网关常在局域网内不能走代理，新闻站点可能必须走代理。未配置时继承 `network.proxy`；独立会话登记进 `_owned_sessions`，退出时关闭 | `tests/test_fix_intel_feeds.py::test_news_session_*`、`::test_shutdown_closes_the_auxiliary_news_session` |
 | 挂掉的源不再拖住主循环 | 实测 `paper` 时 CoinDesk 不可达，新闻抓取按网络重试策略重试 4 次（10s 超时 ×4 ≈ 45s），**整轮决策被新闻拖住**（21:46:41 启动 → 21:47:25 才第一次评测） | 新闻改用专用会话 `build_news_session()`：超时取 `intel.request_timeout_s`、**不重试**（单次尝试）；挂掉的源每轮只付一次超时，随后由按 host 的熔断器快速失败 | `tests/test_fix_intel_feeds.py::test_a_dead_feed_cannot_stall_the_trading_loop`、`::test_news_session_*` |
 | 源命名 | feed 源名从 `feed-0` 改为 URL 主机名（去 `www.`），日志与报告里可直接定位是哪个源 | `tests/test_fix_intel_feeds.py::test_feed_name_*`、`::test_news_aggregator_names_the_sources_after_their_host` |
@@ -426,14 +426,21 @@ $env:PYTHONPATH="$w\src"
 | `intel-route` 自检项 | `doctor` 新增检查项，打印新闻实际路由；路由为 `socks5://`（本机解析）时 `ok: false` 并计入 `warnings`，提示改用 `socks5h://` | `tests/test_fix_intel_feeds.py::test_doctor_warns_when_the_feed_route_resolves_the_names_locally`、`::test_doctor_accepts_a_route_that_resolves_the_names_remotely`、`::test_doctor_does_not_report_a_route_when_the_news_layer_is_off` |
 | 路由判定工具 | `app.news_route()` 解析新闻实际路由，`app.uses_local_dns()` 判定是否本机解析域名 | `tests/test_fix_intel_feeds.py::test_news_route_*`、`::test_a_socks5_route_resolves_the_host_name_locally` |
 | RSS 的 Accept 头 | `ResilientSession` 新增 `default_accept`（默认仍是 `application/json`，模型路由不受影响），新闻会话改用 `application/rss+xml, application/xml;q=0.9, */*;q=0.8` | `tests/test_fix_intel_feeds.py::test_news_session_asks_for_a_feed_content_type`、`::test_the_shared_session_still_asks_for_json` |
+| 冗余源（用户拍板） | CoinDesk 按出口 IP 限流，掉出某一轮就会让模型少掉一半新闻。经同一路由实测可达的 `https://decrypt.co/feed`（HTTP 200，约 42.0 KB）与 `https://theblock.co/rss.xml`（HTTP 200，约 34.2 KB）被加入 `intel.feeds`，源数 2 → 4 | `tests/test_fix_intel_feeds.py::test_shipped_configuration_enables_the_news_feeds` |
+| 回看窗口 120 → 1440 分钟 | 加了冗余源才发现真正的问题在过滤：四个源共抓到 **60 条**原始新闻，经 120 分钟回看 + 相关度过滤后**只剩 1 条**进模型上下文——低频源（decrypt、theblock）一天只更新几次，2 小时窗口把它们全滤掉了，冗余源等于白加 | 出厂 `intel.lookback_minutes` 改为 **1440**（24 h）；实测进模型上下文的相关新闻 1 条 → **11 条**。真正进模型的条数仍由 `max_items`（20）封顶，模型输入不会因此变大 | `tests/test_fix_intel_feeds.py::test_shipped_configuration_enables_the_news_feeds` |
 
 ### 修复后的实测
 
-- `grokbot doctor`：退出码 0；`intel-route: feed route: socks5h://127.0.0.1:1080`（ok）、
-  `feed-cointelegraph.com: HTTP 200, 52705 bytes`、`feed-coindesk.com: HTTP 200, 27974 bytes`。
+- `grokbot doctor`（四个源）：退出码 0；`intel-route: feed route: socks5h://127.0.0.1:1080`（ok）、
+  `feed-cointelegraph.com: HTTP 200, 52705 bytes`、`feed-decrypt.co: HTTP 200, 42021 bytes`、
+  `feed-theblock.co: HTTP 200, 34187 bytes`；`feed-coindesk.com` 在限流窗口内是
+  `HTTP 429`（只进 `warnings`，退出码仍为 0）。
 - 真实代码路径（`build_news_session` → `RssNewsSource.fetch` → `NewsAggregator.collect`）：
-  Cointelegraph 正常解析出 5 条（标题 + 发布时间齐全），CoinDesk 同样解析出 5 条
-  （如「Bitcoin rebounds toward $48,000 as it closes in on snapping nine-week…」）。
+  该轮 **Cointelegraph / Decrypt / The Block 各解析出 20 条**原始条目（标题 + 链接 + 发布时间齐全，
+  如「Bitcoin rebounds toward $48,000 as it closes in on snapping nine-week…」），CoinDesk 那一轮是 429；
+  经回看 + 相关度过滤后，**进模型上下文的相关新闻 11 条**（回看窗口 120 分钟时只有 1 条）。
+- `grokbot paper --duration 45`：退出码 0，`decisions=2`、`degraded_decisions=0`、
+  `orders_submitted=1`、`risk_blocks=0`、`llm_tokens=20222/2000000`、`intel_feeds=4`。
 - 仍存在的客观限制：CoinDesk 的 RSS 出口按 IP 限流，连续跑 `doctor` / `paper` / `decide`
   会偶发 429，表现为某个源这一轮没有新闻（其余源照常）。bot 的新闻频率是每个决策周期一次
-  （本机 900 s），正常节奏不会触发；需要冗余可再往 `intel.feeds` 补源（尚未拍板）。
+  （本机 900 s），正常节奏不会触发；已按用户拍板补入 decrypt / theblock 两个冗余源兜底。
