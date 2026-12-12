@@ -13,6 +13,7 @@
 | 操作系统 | Windows / Linux / macOS | 纯 Python，无平台相关依赖 |
 | 运行时依赖 | `requests>=2.31`、`PyYAML>=6.0` | 见 `requirements.txt` |
 | 开发依赖 | `pytest>=8.0`、`pytest-cov>=5.0` | `pip install -e ".[dev]"` |
+| 可选依赖 | `PySocks>=1.7` | 只有走 SOCKS5 代理时需要，`pip install -e ".[proxy]"` |
 
 **不需要**编译工具、不需要 numpy/pandas、不需要数据库服务
 （SQLite 是标准库自带的）。
@@ -61,7 +62,7 @@ pip install -e ".[dev]"
 
 ```bash
 grokbot --help
-python -m pytest -q        # 337 个用例
+python -m pytest -q        # 363 个用例
 ```
 
 ---
@@ -106,14 +107,39 @@ export BINANCE_API_KEY="..."
 export BINANCE_API_SECRET="..."
 ```
 
-`.env.example` 是模板，可以复制成 `.env`（已在 `.gitignore` 里）作为参考，
-但**它不会被程序自动加载**——需要你的 shell、进程管理器或 `python-dotenv`
-之类的方式把变量注入进来。
+`.env.example` 是模板，可以复制成 `.env`（已在 `.gitignore` 里）。
+**程序会自动加载 `.env`**：先找当前工作目录，再找仓库根目录；
+真实环境变量优先级最高，其次是工作目录的 `.env`，最后是仓库根目录的 `.env`。
+所以密钥可以留在 `.env` 里，不必每次都在 shell 里重新导出。
+
+```dotenv
+# .env
+XAI_API_KEY=xai-...
+BINANCE_API_KEY=...
+BINANCE_API_SECRET=...
+```
 
 | 变量 | 必需？ |
 | --- | --- |
 | `XAI_API_KEY` | `paper` / `live` 需要（模型层） |
 | `BINANCE_API_KEY` / `BINANCE_API_SECRET` | 只有 `live` 需要 |
+
+### 3.4 需要代理时
+
+交易所直连不通时，把代理写进 `.env` 或环境变量：
+
+```dotenv
+GROKBOT_PROXY=socks5://127.0.0.1:1080
+```
+
+SOCKS5 需要额外装 `requests` 的 SOCKS 传输：
+
+```bash
+pip install "grokbot[proxy]"      # 等价于 pip install "PySocks>=1.7"
+```
+
+模型网关在内网、代理到不了时，用 `GROKBOT_XAI_PROXY=none` 让决策层直连，
+交易所流量仍走代理——两层代理是独立配置的。
 
 完整的变量清单见 [`CONFIGURATION.md`](CONFIGURATION.md) 第 13 节。
 

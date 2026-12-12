@@ -1,6 +1,6 @@
 # grokbot verification report
 
-- Generated: `2026-12-12T09:28:40+00:00`
+- Generated: `2026-12-12T09:46:25+00:00`
 - Python: `3.11.15`
 - Platform: `Windows 10 (AMD64)`
 - Command: `python scripts/verify.py`
@@ -10,12 +10,12 @@
 | metric | value |
 | --- | --- |
 | exit code | 0 |
-| tests collected | 337 |
-| passed | 337 |
+| tests collected | 363 |
+| passed | 363 |
 | failed | 0 |
 | errors | 0 |
 | skipped | 0 |
-| duration | 6.102 s |
+| duration | 6.16 s |
 
 ### Test files
 
@@ -44,6 +44,7 @@
 | `tests/test_marketdata.py` | 6/6 passed | |
 | `tests/test_monitoring.py` | 4/4 passed | |
 | `tests/test_paper_broker.py` | 8/8 passed | |
+| `tests/test_proxy_env.py` | 26/26 passed | |
 | `tests/test_regressions.py` | 27/27 passed | |
 | `tests/test_replay.py` | 9/9 passed | |
 | `tests/test_risk.py` | 13/13 passed | |

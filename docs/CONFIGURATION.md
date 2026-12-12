@@ -36,6 +36,24 @@ settings = Settings.load("config/config.yaml")
 **加载即校验**：任何不合法的值在启动时抛 `ConfigError`，不会拖到交易中途才炸。
 YAML 里出现未知的段或未知的键，也会直接报错——不会静默忽略。
 
+### 1.1 `.env` 文件（第四层，密钥不进命令行）
+
+`Settings.load()` 会自动读取 `.env`：先找**当前工作目录**，再找**仓库根目录**。
+真实环境变量优先级最高，其次是工作目录的 `.env`，最后是仓库根目录的 `.env`；
+同名变量以更具体的位置为准。
+
+`.env` 已被 `.gitignore` 忽略，密钥因此不会进入仓库，也不用出现在 shell 历史里：
+
+```dotenv
+GROKBOT_PROXY=socks5://127.0.0.1:1080
+GROKBOT_XAI_BASE_URL=http://192.168.3.80:4000/v1
+GROKBOT_XAI_API_KEY=sk-...
+GROKBOT_MODEL=MiniMax-M2.7
+GROKBOT_XAI_PROXY=none
+```
+
+模板见 [`.env.example`](../.env.example)。
+
 ---
 
 ## 2. 顶层
@@ -62,11 +80,21 @@ YAML 里出现未知的段或未知的键，也会直接报错——不会静默
 | `rate_limit_per_s` | `8.0` | 令牌桶速率 |
 | `circuit_failure_threshold` | `5` | 连续失败多少次打开熔断器 |
 | `circuit_reset_s` | `30.0` | 熔断后多久进入半开状态 |
-| `proxy` | `null` | 代理，如 `http://127.0.0.1:7890` |
+| `proxy` | `null` | 代理，如 `http://127.0.0.1:7890` 或 `socks5://127.0.0.1:1080` |
 | `user_agent` | `grokbot/0.1` | User-Agent |
 
 可重试的 HTTP 状态码：`408, 425, 429, 500, 502, 503, 504`。
 `429` 会走指数退避 + 抖动。
+
+**代理**：所有交易所请求（行情、下单）都走 `network.proxy`。
+`requests` 走 SOCKS5 需要额外的 `PySocks`：
+
+```bash
+pip install "grokbot[proxy]"
+```
+
+`grokbot doctor` 的联网体检用的是**同一个**代理配置——代理不通时它会直接报
+`binance-api` 不可达，而不是悄悄直连。
 
 ---
 
@@ -174,7 +202,7 @@ YAML 里出现未知的段或未知的键，也会直接报错——不会静默
 | 键 | 默认 | 校验 | 说明 |
 | --- | --- | --- | --- |
 | `enabled` | `true` | — | 是否启用模型 |
-| `base_url` | `https://api.x.ai/v1` | 必须 `https://` | API 基址 |
+| `base_url` | `https://api.x.ai/v1` | 公网必须 `https://`；内网可 `http://` | API 基址 |
 | `model` | `grok-4.7` | 非空 | 模型 ID |
 | `api_key_env` | `XAI_API_KEY` | — | **存放密钥的环境变量名**（不是密钥本身） |
 | `temperature` | `0.2` | `[0,2]` | 采样温度 |
@@ -186,6 +214,30 @@ YAML 里出现未知的段或未知的键，也会直接报错——不会静默
 | `conversation_id` | `""` | — | 会话 ID，用于服务端缓存 |
 | `system_prompt` | `""` | — | 自定义系统提示词；留空用内置 |
 | `price_band_pct` | `0.02` | `[0,1]` | 模型价格与市价的最大允许距离 |
+| `proxy` | `""` | — | 模型端点专用代理：留空=继承 `network.proxy`，`none`/`direct`=直连 |
+
+### 9.1 指向 OpenAI 兼容网关
+
+`base_url` 可以指向任何 OpenAI 兼容的 chat-completions 网关
+（oneapi、vLLM、Ollama 兼容层……）：
+
+```yaml
+grok:
+  base_url: "http://192.168.3.80:4000/v1"
+  model: "MiniMax-M2.7"
+  proxy: "none"          # 网关在内网，不能走出站代理
+```
+
+**安全约束**：`http://` 只对 **loopback / 私有网段** 放行；
+公网地址仍必须 `https://`，避免 API key 明文外发。
+
+**代理分层**：`network.proxy` 管交易所，`grok.proxy` 管模型。
+两者一致时复用同一个 session，不同则单独建一个——
+典型场景是「交易所必须走代理、网关在内网直连」。
+
+**强制思考的模型**（MiniMax、DeepSeek-R1 等）会把思维链内联在 `content` 里，
+`grokbot` 会自动剥掉 `<think>...</think>` 再解析 JSON，
+因此这些网关返回的答案可以直接用。
 
 ---
 
@@ -250,6 +302,10 @@ YAML 里出现未知的段或未知的键，也会直接报错——不会静默
 | `GROKBOT_DB_PATH` | 覆盖 `market_data.db_path` |
 | `GROKBOT_PROXY` | 覆盖 `network.proxy` |
 | `GROKBOT_MODEL` | 覆盖 `grok.model` |
+| `GROKBOT_XAI_BASE_URL` | 覆盖 `grok.base_url`（OpenAI 兼容端点） |
+| `GROKBOT_XAI_API_KEY` | 覆盖模型密钥，按 `grok.api_key_env` 指定的名字导出 |
+| `GROKBOT_XAI_PROXY` | 覆盖 `grok.proxy`（模型端点专用代理） |
+| `GROKBOT_XAI_MAX_TOKENS` | 覆盖 `grok.max_tokens` |
 | `GROKBOT_FEISHU_WEBHOOK` | 覆盖 `alerts.feishu_webhook` |
 | `GROKBOT_ALERT_WEBHOOK` | 覆盖 `monitoring.alert_webhook` |
 | `GROKBOT_DRY_RUN` | 覆盖 `alerts.dry_run`（`1/true/yes/on` 为真） |
@@ -258,13 +314,13 @@ YAML 里出现未知的段或未知的键，也会直接报错——不会静默
 
 | 变量 | 用途 |
 | --- | --- |
-| `XAI_API_KEY` | xAI API key（变量名由 `grok.api_key_env` 指定） |
+| `XAI_API_KEY` | 模型 API key（变量名由 `grok.api_key_env` 指定） |
 | `BINANCE_API_KEY` | Binance API key |
 | `BINANCE_API_SECRET` | Binance API secret |
 
-> `config.py` 的模块文档里提到过 `GROKBOT_XAI_API_KEY`，
-> 但**当前实现没有读取它**。请直接使用 `XAI_API_KEY`，
-> 或修改 `grok.api_key_env` 指向你习惯的变量名。
+> `GROKBOT_XAI_API_KEY` **现在会被读取**：它把密钥导出到 `grok.api_key_env`
+> 指向的变量名（默认 `XAI_API_KEY`），**不会**覆盖已经存在的同名变量。
+> 也可以直接设置 `XAI_API_KEY`，或把 `grok.api_key_env` 指向你习惯的变量名。
 
 ---
 
@@ -364,6 +420,7 @@ grok:
   conversation_id: ""
   system_prompt: ""
   price_band_pct: 0.02
+  proxy: ""
 
 triggers:
   enabled: true
@@ -419,5 +476,6 @@ grokbot --config /etc/grokbot/config.yaml paper --duration 600
 - **永远不要**把 API key 写进 `config.yaml`、`.env` 提交进仓库或日志。
 - 配置里只出现**变量名**（`grok.api_key_env`）。
 - `.env.example` 是模板，里面没有真实值。
-- 用系统环境变量、进程管理器或密钥管理服务注入。
-- 轮换密钥时只需更新环境变量，不用改配置。
+- 真实密钥放 `.env`（已被 git 忽略）或系统环境变量、进程管理器、密钥管理服务。
+- 轮换密钥时只需更新环境变量或 `.env`，不用改配置。
+- 日志与错误信息只出现变量名，不出现密钥值。

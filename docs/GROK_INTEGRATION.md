@@ -57,6 +57,27 @@ grok:
 `grok.api_key_env` 里存的是**变量名**；缺失时 `GrokClient.api_key()` 抛 `AuthError`，
 决策层把它降级为 HOLD 并记 `degraded=True`。
 
+### 2.1 指向 OpenAI 兼容网关
+
+xAI 之外，任何 OpenAI 兼容的 chat-completions 端点都可以用：
+
+```yaml
+grok:
+  base_url: "http://192.168.3.80:4000/v1"   # oneapi / vLLM / 兼容层
+  model: "MiniMax-M2.7"
+  api_key_env: "XAI_API_KEY"
+  proxy: "none"                              # 网关在内网，走直连
+```
+
+- `http://` **只对 loopback / 私有网段放行**；公网必须 `https://`，
+  避免 API key 明文外发。
+- `grok.proxy` 与 `network.proxy` 是**两层独立**的代理：
+  留空继承 `network.proxy`，`none` / `direct` 表示直连。
+  典型组合是「交易所走代理、网关在内网直连」。
+- 环境变量写法：`GROKBOT_XAI_BASE_URL`、`GROKBOT_XAI_API_KEY`、
+  `GROKBOT_XAI_PROXY`、`GROKBOT_XAI_MAX_TOKENS`（见
+  [`CONFIGURATION.md`](CONFIGURATION.md) 第 13 节）。
+
 ---
 
 ## 3. 输出 Schema
@@ -85,6 +106,15 @@ grok:
 | `take_profit` | number\|null | `> 0` | 止盈价，可为 null |
 | `rationale` | string | — | 简短理由 |
 | `time_horizon` | string | — | 预期持仓周期 |
+
+> **可空字段用 `anyOf` 而不是 `"type": ["number", "null"]`。**
+> 部分 OpenAI 兼容网关（oneapi → MiniMax 等）会拒绝联合 `type` 数组并返回
+> HTTP 400；`anyOf` 语义相同且被广泛支持。
+
+> **强制思考的模型**（MiniMax、DeepSeek-R1）会把思维链内联在 `content` 里。
+> `llm/schema.py::strip_reasoning()` 会剥掉 `<think>...</think>`（含被截断的残块），
+> `extract_json_object()` 再从剩下的内容里取出 JSON 对象（容忍代码围栏、前后废话、
+> 字符串里的花括号）。
 
 解析在 `TradingDecision.from_dict()` 里做**二次校验**（不信任 Schema 已被服务端执行）：
 

@@ -9,18 +9,21 @@
 
 | 已验证 | 未验证 |
 | --- | --- |
-| 337 个单元测试全部通过 | **与 `api.x.ai` 的真实连通性** |
-| 4 个合成场景仿真可复现 | **与 `api.binance.com` 的真实连通性** |
+| 363 个单元测试全部通过 | **与 `api.x.ai` 官方端点的真实连通性** |
+| 4 个合成场景仿真可复现 | **真实交易所的成交、撤单、部分成交行为** |
 | 相同种子产生逐字节一致的输出 | **`paper` / `live` 端到端运行** |
-| 外部依赖路径由假 transport / 假 session 覆盖 | 真实交易所的成交、撤单、部分成交行为 |
-| CLI 各子命令的离线冒烟 | 真实 API key 下的模型输出质量 |
+| 外部依赖路径由假 transport / 假 session 覆盖 | 真实 API key 下的模型输出质量 |
+| CLI 各子命令的离线冒烟 | |
+| **经 SOCKS5 代理与 `api.binance.com` 的真实连通性**（`grokbot doctor`） | |
+| **经 OpenAI 兼容网关的真实模型调用**（`grokbot decide`） | |
 
-构建这个系统的机器**无法访问外网**，因此所有外部依赖路径都用
-假 transport / 假 session 覆盖，仿真结果来自进程内生成的合成行情。
+测试套件本身**完全离线**：外部依赖路径都用假 transport / 假 session 覆盖，
+仿真结果来自进程内生成的合成行情。
 
-**在动真金白银之前，请在一台有连通性的主机上跑一遍**
-`grokbot doctor`、`grokbot paper`、`grokbot simulate`，并自行核对数字。
-详见 [`OPERATIONS.md`](OPERATIONS.md) 的上线检查清单。
+**联网部分单独验证**（不进入 CI）：在一台有连通性的主机上跑
+`grokbot doctor`（行情可达性 + 配置 + 凭据）与 `grokbot decide`
+（真实模型调用），再按 [`OPERATIONS.md`](OPERATIONS.md) 的上线检查清单
+逐项核对数字。
 
 ---
 
@@ -30,10 +33,10 @@
 python -m pytest -q
 ```
 
-当前 **337 个用例**全部通过（约 6 秒）。
+当前 **363 个用例**全部通过（约 6 秒）。
 
 ```
-337 passed in 6.07s
+363 passed in 6.16s
 ```
 
 > **不装包也能跑**：`pyproject.toml` 里 `pythonpath = ["src"]`，pytest 会自己把
@@ -91,6 +94,7 @@ python -m pytest --cov=grokbot --cov-report=term-missing
 | `tests/test_fix_killswitch.py` | kill switch 失败即熔断、原子写 |
 | `tests/test_fix_llm_http.py` | 凭据脱敏、熔断按 host、只读工具拦截、新闻去重、情绪摘要 |
 | `tests/test_fix_monitoring_models.py` | 告警去重、持仓市值回退 |
+| `tests/test_proxy_env.py` | `.env` 加载与优先级、代理解析、doctor 走代理、强制思考模型的 JSON 解析、网关兼容的 JSON Schema |
 
 ### 关键测试点
 
@@ -290,8 +294,8 @@ python scripts/verify.py
 
 | 解释器 | 结果 |
 | --- | --- |
-| CPython 3.12.13 | **337 passed in 6.07s**，`scripts/verify.py` 退出码 `0`，仿真输出 SHA-256 前缀 `03a00ce0fca54d71` |
-| CPython 3.11.15 | **337 passed in 6.66s**，`scripts/verify.py` 退出码 `0`，仿真输出 SHA-256 前缀 `0b5f03cf4e45961c` |
+| CPython 3.12.13 | **363 passed**，`scripts/verify.py` 退出码 `0`，仿真输出 SHA-256 前缀 `03a00ce0fca54d71` |
+| CPython 3.11.15 | **363 passed in 6.16s**，`scripts/verify.py` 退出码 `0`，仿真输出 SHA-256 前缀 `0b5f03cf4e45961c` |
 
 两个版本的 `metrics` 与 `risk_blocks` 数值完全一致（见第 3 节的说明）。
 `artifacts/test_report.md` 里记录了每次运行的环境、Python 版本、

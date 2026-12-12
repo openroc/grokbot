@@ -63,6 +63,50 @@ Full instructions: [`docs/INSTALLATION.md`](docs/INSTALLATION.md).
 
 ---
 
+## Network access, proxies and the model endpoint
+
+**Proxies.** Every exchange request (market data *and* order placement) goes
+through `network.proxy` / `GROKBOT_PROXY`. HTTP proxies and SOCKS5 proxies are
+both supported; SOCKS5 needs the optional transport dependency:
+
+```bash
+pip install "grokbot[proxy]"     # PySocks
+```
+
+```dotenv
+GROKBOT_PROXY=socks5://127.0.0.1:1080
+```
+
+`grokbot doctor` uses the very same proxy, so a blocked exchange shows up as
+`binance-api: unreachable` instead of silently bypassing the tunnel.
+
+**A `.env` file** in the working directory (or the repository root) is loaded
+automatically. Real environment variables always win over the file, and the
+file is git-ignored - secrets never reach the repository:
+
+```dotenv
+GROKBOT_PROXY=socks5://127.0.0.1:1080
+GROKBOT_XAI_BASE_URL=http://192.168.3.80:4000/v1
+GROKBOT_XAI_API_KEY=sk-...
+GROKBOT_MODEL=MiniMax-M2.7
+GROKBOT_XAI_PROXY=none
+```
+
+**OpenAI-compatible gateways.** `grok.base_url` may point at any compatible
+chat-completions endpoint (oneapi, vLLM, Ollama-compatible gateways). Plain
+`http://` is only accepted for loopback / private hosts, so an API key is never
+sent in clear text to the public internet.
+
+**Two proxy layers.** `network.proxy` carries the exchange traffic, while
+`grok.proxy` routes the model traffic independently - set it to `none` when the
+gateway lives inside the LAN and the outbound tunnel cannot reach it. Models
+that always think (MiniMax, DeepSeek-R1) are handled: the inline
+`<think>...</think>` block is stripped before the JSON payload is parsed.
+
+See [`docs/CONFIGURATION.md`](docs/CONFIGURATION.md) for the full reference.
+
+---
+
 ## Package layout
 
 ```
