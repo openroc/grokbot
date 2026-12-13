@@ -68,9 +68,6 @@ from .triggers import TriggerGate
 
 logger = get_logger("app")
 
-#: How often the news digest is refreshed (seconds).
-NEWS_REFRESH_S = 60.0
-
 #: Share of the daily token budget below which the operator is warned.
 BUDGET_WARN_RATIO = 0.2
 
@@ -125,6 +122,7 @@ def build_news_aggregator(settings: Settings, session: Any) -> NewsAggregator:
         max_items=settings.intel.max_items,
         lookback_minutes=settings.intel.lookback_minutes,
         min_relevance=settings.intel.min_relevance,
+        max_workers=settings.intel.fetch_workers,
     )
 
 
@@ -171,13 +169,14 @@ def build_news_session(settings: Settings) -> ResilientSession:
     """Create the HTTP session used for the news fetches.
 
     The news fetches run **inside** the trading loop, so they must not stall
-    it: the session uses the (shorter) ``intel.request_timeout_s`` and a single
-    attempt instead of the network retry policy.  A dead feed therefore costs
-    one timeout per evaluation - and the per-host circuit breaker makes the
-    following evaluations fail immediately - instead of blocking the loop for
-    minutes.  ``intel.proxy`` decides the route; it is separate from the model
-    route on purpose: a news site blocked on the direct route may still be
-    reachable through a proxy, while the model gateway usually must not go
+    it: the session uses the (shorter) ``intel.request_timeout_s`` instead of
+    the network timeout and allows ``intel.max_retries`` retries per feed (so
+    ``1`` means one retry, i.e. two attempts in the worst case).  A feed that
+    times out once is usually a tunnel that hiccuped, so one retry is worth it;
+    the per-host circuit breaker makes the following evaluations fail
+    immediately.  ``intel.proxy`` decides the route; it is separate from the
+    model route on purpose: a news site blocked on the direct route may still
+    be reachable through a proxy, while the model gateway usually must not go
     through one.  A feed that answers with HTTP 429 is put on a cool-down
     instead of being retried, so a rate-limited site is left alone.
     """
@@ -185,7 +184,7 @@ def build_news_session(settings: Settings) -> ResilientSession:
     raw = settings.intel.proxy if settings.intel.proxy else network.proxy
     return ResilientSession(
         timeout_s=settings.intel.request_timeout_s,
-        max_retries=0,
+        max_retries=settings.intel.max_retries,
         rate_limit_per_s=network.rate_limit_per_s,
         circuit_failure_threshold=network.circuit_failure_threshold,
         circuit_reset_s=network.circuit_reset_s,
@@ -410,17 +409,25 @@ class TradingApp:
 
     # -- news ---------------------------------------------------------------
     def _refresh_news(self) -> list[NewsItem]:
-        """Refresh the news digest at most every :data:`NEWS_REFRESH_S` seconds.
+        """Refresh the news digest at most every ``intel.refresh_interval_s``.
 
         The digest is refreshed **by time**, not by whether it happens to be
         empty: a non-empty cache used to short-circuit the whole check, so the
         first successful collection froze the news for the entire lifetime of
         the process - new articles never reached the model again.
+
+        The interval is a configuration value because it is the request rate
+        towards the RSS sources: the main loop builds a snapshot every couple
+        of seconds, so a short interval hammers the feeds (and an IP-limited
+        feed answers 429) even though the model only reads the digest at the
+        next evaluation.  A failed round does not shorten the wait either -
+        the next attempt happens one interval later.
         """
         if not self.settings.intel.enabled:
             return []
         now = time.monotonic()
-        if (now - self._news_fetched_at) < NEWS_REFRESH_S:
+        interval = self.settings.intel.refresh_interval_s
+        if (now - self._news_fetched_at) < interval:
             return self._news_items
         self._news_fetched_at = now
         try:
@@ -618,13 +625,25 @@ class TradingApp:
                 continue
 
             snapshot = self.snapshot_builder.build(symbol, book, self.portfolio)
+            # The model can only propose an adjustment to the protective levels
+            # if it knows what they currently are.
+            snapshot.protective = dict(self._protective.get(symbol, {}))
             if not self._should_evaluate(symbol, snapshot):
                 continue
 
             outcome = self._decide(symbol, snapshot)
             self._audit_decision(outcome, snapshot)
             signal = outcome.signal
-            if signal is None or not signal.is_actionable:
+            if signal is None:
+                continue
+
+            if signal.action is Action.ADJUST_SL_TP:
+                # An adjustment is not an order: it re-prices the protective
+                # levels of an open position and never reaches the exchange.
+                self._apply_protective_adjustment(symbol, signal, book)
+                continue
+
+            if not signal.is_actionable:
                 continue
 
             result = self.engine.execute(signal, book=book)
@@ -823,6 +842,85 @@ class TradingApp:
         if target is not None:
             levels["take_profit"] = float(target)
         self._protective[symbol] = levels
+
+    def _apply_protective_adjustment(
+        self, symbol: str, signal: Any, book: OrderBook | None = None
+    ) -> None:
+        """Apply an ``ADJUST_SL_TP`` proposal to the protective levels.
+
+        The proposal was already screened (an open position, the correct side
+        of the price and a tightening of the existing protection), so this only
+        re-prices the levels: a level the proposal does not mention
+        (``null``) stays as it is.  It never places an order.
+        """
+        position = self.portfolio.positions.get(symbol)
+        if position is None or position.size == 0:
+            logger.warning("adjustment for %s ignored: the position is closed", symbol)
+            return
+
+        price = book.mid if book is not None else None
+        if price is None:
+            price = signal.price
+        if price is None:
+            logger.warning("adjustment for %s ignored: no price is available", symbol)
+            return
+
+        proposed_stop = signal.metadata.get("stop_loss")
+        proposed_target = signal.metadata.get("take_profit")
+        long = position.size > 0
+        if proposed_stop is not None:
+            stop = Decimal(str(proposed_stop))
+            if (long and stop >= price) or (not long and stop <= price):
+                logger.warning(
+                    "adjustment for %s ignored: stop loss %s is on the wrong side of %s",
+                    symbol,
+                    proposed_stop,
+                    price,
+                )
+                return
+        if proposed_target is not None:
+            target = Decimal(str(proposed_target))
+            if (long and target <= price) or (not long and target >= price):
+                logger.warning(
+                    "adjustment for %s ignored: take profit %s is on the wrong side of %s",
+                    symbol,
+                    proposed_target,
+                    price,
+                )
+                return
+
+        current = dict(self._protective.get(symbol, {}))
+        levels = dict(current)
+        if proposed_stop is not None:
+            levels["stop_loss"] = float(proposed_stop)
+        if proposed_target is not None:
+            levels["take_profit"] = float(proposed_target)
+        self._protective[symbol] = levels
+
+        logger.info(
+            "adjusted protective levels for %s: stop_loss %s -> %s, take_profit %s -> %s",
+            symbol,
+            current.get("stop_loss"),
+            levels.get("stop_loss"),
+            current.get("take_profit"),
+            levels.get("take_profit"),
+        )
+        self._log_event(
+            "protective_adjustment",
+            f"protective levels adjusted for {symbol}",
+            {"symbol": symbol, "previous": current, "current": levels},
+        )
+        self._notify(
+            "decision",
+            f"protective levels adjusted for {symbol}: stop {levels.get('stop_loss')}, "
+            f"target {levels.get('take_profit')}",
+            severity="info",
+            fields={
+                "symbol": symbol,
+                "stop_loss": levels.get("stop_loss"),
+                "take_profit": levels.get("take_profit"),
+            },
+        )
 
     def _mark_positions(self) -> None:
         """Mark the open positions to the current mid price."""

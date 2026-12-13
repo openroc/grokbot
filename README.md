@@ -193,6 +193,13 @@ market poll → trigger gate → Grok proposal → deterministic screen → risk
    enforce the JSON schema, a percentage answer (`45`) is accepted and converted once at
    the parsing boundary (`llm/schema.py::_parse_confidence`), so a valid proposal is never
    dropped over a unit mismatch.
+   The model may also propose `ADJUST_SL_TP`, which re-prices the protective levels of an
+   **open** position instead of placing an order. It has its own screening branch
+   (`decision.py::screen_adjustment`): there must be an open position, the levels must sit
+   on the correct side of the price, and the proposal may only **tighten** the existing
+   protection (a `null` level means *unchanged*, never *remove it*). It is not part of
+   `Signal.is_actionable`, so it can never reach the exchange; the trading loop applies it
+   to its protective book instead.
 4. **Risk gateway** (`risk/`): portfolio-level limits (daily loss, drawdown, total
    exposure, per-market exposure, order frequency) plus pre-order guards (kill switch,
    open-order count, duplicate window, absolute price band, tick alignment, quantity
@@ -208,7 +215,9 @@ market poll → trigger gate → Grok proposal → deterministic screen → risk
    profit are remembered as protective levels and force a close when hit; the close
    price must **cross the spread** (bid for longs, ask for shorts) or the order would
    rest and never fill. A portfolio-level `stop_loss_pct` check closes positions whose
-   unrealised loss exceeds the configured fraction of equity.
+   unrealised loss exceeds the configured fraction of equity. The model sees the current
+   levels (they travel in the snapshot context) and may tighten them with an
+   `ADJUST_SL_TP` proposal.
 
 > **Live and replay share one implementation**: the online engine and the replay use the
 > same module-level `screen_decision()`, so `grokbot replay` reproduces exactly the
@@ -317,8 +326,11 @@ See [`docs/TESTING.md`](docs/TESTING.md).
   proxy while a news site may require one. `grokbot doctor` probes every configured
   feed and lists a source that fails under `warnings` — an unreachable feed is reported
   but never fails the environment check as a whole. News fetching uses its own transport
-  (own timeout `intel.request_timeout_s`, **no retries**), so a dead feed costs one
-  timeout per evaluation instead of stalling the trading loop. With `intel.enabled=true` and an
+  (own timeout `intel.request_timeout_s`, at most `intel.max_retries` retries per feed — a
+  timeout or a network error is retried, an HTTP 429 never is), and the configured feeds are
+  fetched **concurrently** (`intel.fetch_workers`, four by default) so a round in which the
+  whole exit link stalls costs one timeout instead of one timeout per feed. A dead feed
+  therefore costs one timeout per evaluation instead of stalling the trading loop. With `intel.enabled=true` and an
   empty `intel.feeds` list the model would still see no news and no sentiment at all;
   `grokbot doctor` reports that explicitly under the `intel` check. Use a **`socks5h://`**
   proxy for the feeds: `socks5://` resolves the host name with the local resolver, so a

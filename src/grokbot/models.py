@@ -256,6 +256,12 @@ class MarketSnapshot:
     news: list[dict[str, Any]] = field(default_factory=list)
     sentiment: dict[str, Any] = field(default_factory=dict)
     position: dict[str, Any] = field(default_factory=dict)
+    #: The protective levels currently attached to the position
+    #: (``stop_loss`` / ``take_profit``).  The model needs them to propose an
+    #: ``ADJUST_SL_TP``: without the current levels "adjust" has no reference
+    #: point, and the screening rules cannot tell a tightening from a
+    #: loosening.
+    protective: dict[str, float] = field(default_factory=dict)
 
     def to_context(self) -> dict[str, Any]:
         """Render the snapshot as the plain dict the prompt builder consumes."""
@@ -273,6 +279,7 @@ class MarketSnapshot:
             "news": list(self.news),
             "sentiment": dict(self.sentiment),
             "position": dict(self.position),
+            "protective": dict(self.protective),
         }
 
 

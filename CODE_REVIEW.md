@@ -356,10 +356,11 @@ $env:PYTHONPATH="$w\src"
 
 - **28 条缺陷已逐条修复**，回归用例分布在 `tests/test_regressions.py`（27 条核心行为）、
   `tests/test_fix_*.py`、`tests/test_simulation.py` 等文件中；当前 `scripts/verify.py`
-  全量通过（**477 个用例**，退出码 0）。
+  全量通过（**481 个用例**，退出码 0）。
   > 本轮没有重新逐条复现原始复现步骤；该结论来自代码改动本身与上述回归用例。
-> 另有两轮复审各自新发现缺陷并已修复：**F1–F4**（2026-12-12 复审，见下文）
-> 与 **F5–F6**（2026-12-13 两小时实盘暴露的两个 P0，见文末），合计 6 条，
+> 另有两轮复审各自新发现缺陷并已修复：**F1–F4**（2026-12-12 复审，见下文）、
+> **F5–F6**（2026-12-13 两小时实盘暴露的两个 P0，见文末）与
+> **F7**（2026-12-13 新闻刷新频率硬编码，见文末第三轮），合计 7 条，
 > 均带独立回归用例。
 - 随后在**真实联网运行**（`grokbot paper`）中又暴露了两个此前未发现的
   **模型字段单位契约缺陷**，同样已修复并加回归用例：
@@ -462,7 +463,7 @@ $env:PYTHONPATH="$w\src"
 
 | 编号 | 严重度 | 缺陷 | 触发 | 修复 | 回归用例 |
 | --- | --- | --- | --- | --- | --- |
-| F1 | 高 | 新闻摘要在第一次抓取成功后**永不刷新** | `app.py::_refresh_news` 的刷新判据是 `if self._news_items or (now - self._news_fetched_at) < NEWS_REFRESH_S`：缓存非空时恒真，`collect()` 永远不会再被调用。实测跨 2 小时 3 次调用只触发 1 次抓取 | 判据改为**只看时间戳**：`if (now - self._news_fetched_at) < NEWS_REFRESH_S: return self._news_items`。刷新频率仍由 `NEWS_REFRESH_S=60` 与决策节奏（900 s）约束，不会产生高频请求 | `tests/test_fix_intel_feeds.py::test_the_news_digest_is_refreshed_after_the_refresh_interval`、`::test_the_news_digest_is_refetched_after_a_failed_round` |
+| F1 | 高 | 新闻摘要在第一次抓取成功后**永不刷新** | `app.py::_refresh_news` 的刷新判据是 `if self._news_items or (now - self._news_fetched_at) < NEWS_REFRESH_S`：缓存非空时恒真，`collect()` 永远不会再被调用。实测跨 2 小时 3 次调用只触发 1 次抓取 | 判据改为**只看时间戳**：`if (now - self._news_fetched_at) < NEWS_REFRESH_S: return self._news_items`。刷新频率仍由刷新间隔与决策节奏（900 s）约束，不会产生高频请求（该常量在第三轮已改为配置项 `intel.refresh_interval_s`，见文末） | `tests/test_fix_intel_feeds.py::test_the_news_digest_is_refreshed_after_the_refresh_interval`、`::test_the_news_digest_is_refetched_after_a_failed_round` |
 | F2 | 高 | 旧字段 `suggested_position_pct` 在实时解析与回放路径上语义**差 100 倍** | 实时路径 `llm/schema.py::_parse_position_percent` 按百分比原样取用（legacy `0.10` → `0.1%`），回放路径 `strategy/grok_strategy.py::_normalize_position` 按「`≤1.0` 是分数」换算（legacy `0.10` → `10%`）。同一个数值，两条路径给出差 100 倍的仓位 | 新增公开函数 `llm/schema.py::legacy_position_to_percent`：**`≤1.0` 按旧契约的分数（×100），`>1.0` 按已是百分比**，夹在 `[0, 100]`。实时解析与回放**共用这一个函数**，从结构上消除两条路径再次漂移的可能 | `tests/test_fix_position_percent.py::test_the_live_parser_and_the_replay_agree_on_the_legacy_key`、`::test_legacy_fraction_is_read_as_a_fraction_of_the_bankroll` |
 | F3 | 中 | token 预算告警标志不随交易日重置 | `app.py::_maybe_reset_budget` 只调 `grok.reset_daily_budget()`，没复位 `_budget_warned` / `_budget_exhausted_reported` → 第 2 天起「预算不足」警告与「预算耗尽」告警**永久静默** | 在跨日分支里复位两个标志（告警属于交易日，不属于进程） | `tests/test_regressions.py::test_the_budget_alerts_are_armed_again_on_a_new_day`、`::test_the_budget_warning_fires_again_on_the_second_day` |
 | F4 | 低 | doctor 探活只看 HTTP 状态码 | `app.py::doctor` 任何 200 都报 `ok=True`。实测「200 + 拦截页」→ 解析器出 0 条，doctor 却报健康，模型上下文里其实没有新闻 | 探活改用**生产解析器** `intel/news.py::parse_rss`：解析到条目 → `ok=True` 并在 detail 里给出条数；0 条 → `ok=False` + 「no parsable item (challenge page or empty feed)」，按 `critical=False` 进 `warnings`，**不翻转**整体 `ok` 与退出码 | `tests/test_fix_intel_feeds.py::test_doctor_reports_a_challenge_page_as_a_warning`、`::test_doctor_reports_the_number_of_parsed_items` |
@@ -473,7 +474,7 @@ $env:PYTHONPATH="$w\src"
 
 ## 当轮实测（2026-12-12，CPython 3.11.15）
 
-> 以下是 F1–F4 那一轮的快照数字；**当前**的用例数与仿真哈希见文末「第二轮」的实测小节。
+> 以下是 F1–F4 那一轮的快照数字；**当前**的用例数与仿真哈希见文末「第三轮」的实测小节。
 
 - `pytest -q`：全绿，**461 passed / 0 failed**（上一轮为 453）。
 - `scripts/verify.py`：退出码 0，`tests: 461 passed, 0 failed, 0 errors, 0 skipped`；
@@ -543,7 +544,9 @@ $env:PYTHONPATH="$w\src"
 | **新闻会话同享冷却** | `build_news_session()` 用同一套冷却参数 → CoinDesk 429 时不再每分钟打一次 |
 | **回归用例** | `tests/test_fix_news_rate_limit.py::test_429_is_not_part_of_the_generic_retry_policy`、`::test_a_429_is_not_retried`、`::test_a_cooled_down_host_is_not_contacted_again`、`::test_the_cool_down_only_affects_the_cooling_host`、`::test_a_success_clears_the_cool_down`、`::test_consecutive_429s_double_the_cool_down`、`::test_the_cool_down_expires`、`::test_retry_after_is_respected`、`::test_the_cool_down_comes_from_the_configuration` |
 
-## 本轮实测（CPython 3.11.15）
+## 第二轮实测（2026-12-13，CPython 3.11.15）
+
+> 以下是 F5–F6 那一轮的快照数字；**当前**的用例数与仿真哈希见文末「第三轮」的实测小节。
 
 - `pytest -q`：全绿，**477 passed / 0 failed**（上一轮为 461，新增 16 条）。
 - `scripts/verify.py`：退出码 0，`tests: 477 passed, 0 failed, 0 errors, 0 skipped`；
@@ -562,3 +565,125 @@ $env:PYTHONPATH="$w\src"
   按新语义不再唤醒模型）。CoinDesk 429 同样只打了**一次**请求。
   > 该冒烟在**独立的临时工作目录**里跑（`data/`、`logs/` 都在临时目录下），避免与用户当时
   > 仍在运行的那轮 7200 秒 paper 争用同一个 `data/audit.sqlite` 与 `logs/grokbot.log`。
+
+---
+
+# 复审发现与修复（2026-12-13，第三轮：新闻刷新频率）
+
+第二轮把 429 处理对了，但**没解决 429 为什么会持续出现**。用户追问「还有 429 问题」
+时顺带暴露出一条独立的配置缺陷：新闻抓取频率是**硬编码常量**，与系统其余节奏脱钩。
+
+## 触发场景
+
+用户在第二轮修复后跑了一轮 `grokbot paper`（09:56:44 起，默认 `--duration 300`），
+日志里 CoinDesk 的 429 时间戳为 `09:58:50` → `09:59:50` → `10:00:51`——
+**恰好间隔 60 秒**。这个 60 来自 `app.py` 里的模块常量 `NEWS_REFRESH_S = 60.0`，
+与 `triggers.interval_s: 900`（决策节奏）、`min_eval_interval_s: 60` 都无关。
+
+## F7（中）：新闻刷新频率硬编码 60 秒，是 429 持续出现的根因
+
+| 项 | 内容 |
+| --- | --- |
+| **根因** | `src/grokbot/app.py` 里 `NEWS_REFRESH_S = 60.0` 是模块级常量，`_refresh_news()` 直接引用它。刷新频率既不在 `config.yaml` 里，也无法按部署环境调整。而决策节奏是 900 秒、行情轮询是 2 秒——三套节奏各写各的 |
+| **后果** | 每 60 秒对每个 RSS 源发一次请求 → 单源每小时 60 次。CoinDesk 对该出口 IP 持续限流（`52.74.177.202`），于是每分钟必撞一次 429。**加新闻源不解决问题**——限流是 IP 级的，加源只增加覆盖面，还会让请求总数翻倍 |
+| **为什么不是 P0** | 429 只影响 4 个源里的 1 个，且**不影响决策**：实测 `degraded_decisions=0`，其余三源 200，新闻摘要在 1440 分钟回看窗口内依然可用。它是「一直在报警的慢性问题」，不是「系统在错」 |
+| **修复** | 新增配置项 **`intel.refresh_interval_s`**，默认 **300.0**（5 分钟）；删除 `NEWS_REFRESH_S` 常量，`_refresh_news()` 改读 `self.settings.intel.refresh_interval_s`。`IntelConfig.validate()` 增加 `refresh_interval_s > 0` 校验，`FIELD_TYPES["IntelConfig"]` 增加 `"refresh_interval_s": float`；`config/config.yaml` 出厂值写入 `300.0`（每源每小时 12 次） |
+| **默认值的取舍** | 300 秒 ≤ `triggers.interval_s: 900`，保证「新条目触发模型」的延迟仍在可接受范围；且远大于行情轮询 2 秒，不会被循环打爆 |
+| **失败一轮不缩短等待** | `_news_fetched_at` 仍在 `collect()` **之前**更新，因此抓取失败后下一次尝试同样在一个间隔之后，而不是每 2 秒重试一次打爆源 |
+| **配置是唯一真源** | 常量已删除，测试不再引用 `NEWS_REFRESH_S`，而是读 `settings.intel.refresh_interval_s`——避免「改了配置却仍读常量」的漂移 |
+| **回归用例** | `tests/test_fix_intel_feeds.py::test_the_news_refresh_interval_defaults_to_five_minutes`、`::test_the_news_refresh_interval_comes_from_the_configuration`、`::test_a_non_positive_news_refresh_interval_is_rejected`、`::test_the_shipped_configuration_slows_the_news_fetches_down` |
+
+> **范围说明**：本轮只做了「刷新周期做成配置」。**「按源失败退避/跳过」未做**——用户只授权了前者。
+
+## 第三轮实测（2026-12-13，CPython 3.11.15）
+
+- `pytest -q`：全绿，**481 passed / 0 failed**（上一轮为 477，新增 4 条）。
+- `scripts/verify.py`：退出码 0，`tests: 481 passed, 0 failed, 0 errors, 0 skipped`；
+  仿真输出 SHA-256 前缀 `0c6df5c0cbb9f7b8`（与前两轮**一致** —— F7 只改刷新节流，
+  **不进入仿真路径**）。
+- `grokbot doctor`：退出码 **0**，`ok: true`，`warnings: []`。**四个源本轮全部 200**：
+  `feed-coindesk.com: HTTP 200, 28043 bytes, 25 item(s)`、
+  `feed-decrypt.co: HTTP 200, 42034 bytes, 37 item(s)`、
+  `feed-theblock.co: HTTP 200, 33437 bytes, 20 item(s)`。
+- `grokbot paper --duration 45`：退出码 **0**，`decisions=2`、`degraded_decisions=0`、
+  `orders_submitted=0`、`risk_blocks=0`、`llm_tokens=25178/2000000`、`intel_feeds=4`。
+  两条触发都是 `first evaluation (timer)`；BTCUSDT 提议因 `confidence 0.52 below minimum 0.55`
+  被拒，ETHUSDT 提议 `model action HOLD`——均属既有风控/模型行为，与本轮改动无关。
+  45 秒的运行窗口内**未观察到 429**（该轮 doctor 四个源也全部 200）。
+  > 需要说明：这 45 秒的窗口**不足以证明**「300 秒间隔 ⇒ 不再 429」——按新的间隔，
+  > 这段时间内本来就只该有一次抓取。间隔行为本身由时钟受控的单测验证
+  > （`test_the_news_digest_is_refreshed_after_the_refresh_interval`、
+  > `test_the_news_digest_is_refetched_after_a_failed_round`），
+  > 实盘的长期效果需要跑满一个 300 秒以上的窗口才能观察。
+  > 该冒烟同样在**独立的临时工作目录**里跑，跑完即清理。
+
+---
+
+# 复审发现与修复（2026-12-13，第四轮：抓取超时/重试/并发 + `ADJUST_SL_TP` 缺口）
+
+第三轮把「抓多频繁」调对了，但**没解决「抓不动时怎么办」**。这一轮的用户授权是两件事：
+把超时这一轮做成改进（调 timeout / 放开 intel 重试 / 四源并发），以及把 `ADJUST_SL_TP`
+的缺口补上。
+
+## 触发场景
+
+用户于 2026-12-13 10:25:24 起跑 `grokbot paper --duration 7200`。日志里：
+
+| 时间 | 现象 |
+| --- | --- |
+| 10:30:36 – 10:31:06 | 四个源**依次**各超时 10 秒（cointelegraph → coindesk → decrypt → theblock） |
+| 10:35:40 | 只有 theblock 超时，随即触发一次新闻评测 |
+| 10:40:38 – 10:41:08 | 四个源**再次**依次各超时 10 秒 |
+| 10:41:19 | ETHUSDT 的模型提议 `ADJUST_SL_TP`，被拒绝 |
+
+两轮超时里四个源**同时**失败 → 不是某个源变慢，而是**出口代理链路整体卡住**；
+而四源串行 + 10 秒超时 + 零重试，把一次链路抖动放大成 **40 秒**的主循环停顿。
+
+## F8（中）：新闻抓取是「串行 + 短超时 + 不重试」，一次链路抖动放大成 40 秒停顿
+
+| 项 | 内容 |
+| --- | --- |
+| **根因** | `build_news_session()` 硬编码 `max_retries=0`（新闻专用会话**不重试**）；`NewsAggregator.collect()` **逐个**串行抓取四个源；`intel.request_timeout_s` 默认 10 秒。三者叠加 |
+| **后果** | 「所有源都卡住」的一轮 = `4 × 10 s` = **40 秒**全花在主循环里；10 秒的读超时对慢代理链路几乎没有余量，一次抖动就判死刑（重试=0，连一次机会都没有） |
+| **修复（三项，均可配置）** | ① `intel.request_timeout_s` 默认 **10.0 → 15.0**；② 新增 **`intel.max_retries`（默认 1）**——只对**超时/网络错误**重试，**HTTP 429 仍然绝不重试**（429 是独立分支，走按 host 的冷却语义，不动）；③ 新增 **`intel.fetch_workers`（默认 4）**——四个源**并发**抓取 |
+| **并发后的墙钟** | 从 `4 × 超时` 降到 `≈ 1 × 超时 + 退避`：出厂配置下最坏 ≈ **31 秒**（15 秒超时 + 一次退避 + 重试）。串行时同样故障要 60 秒 |
+| **并发不改变语义** | 结果仍按**源的配置顺序**拼接，因此一轮的内容与串行时**逐条一致**（`test_the_parallel_fetch_returns_the_same_items_as_the_serial_one`）；单个源失败只影响它自己（该源视为无条目），不会带崩整批 |
+| **线程安全** | 四个线程共享一个 `ResilientSession`：`RateLimiter` 与 `CircuitBreaker` 本来就有锁，429 冷却字典有 `_rate_limit_lock`；**计数器原本没有锁**，已加 `_stats_lock` + `_count()`（6 处 `self.stats[...] += 1` 全部改掉）。另有一条并发压力用例（6 线程 / 100 次成功 + 1 次 429 + 1 次超时）验证计数不丢、429 只发一次、超时重试恰好两次 |
+| **已知边界** | `requests.Session` 官方不保证线程安全。这里依赖 urllib3 连接池的线程安全性、cookie jar 自带锁，以及本系统只做**无状态 GET**（不写 cookie、不改共享 header）；**真实网络上的并发尚未专门验证**（压力用例用的是假会话） |
+| **配置是唯一真源** | `IntelConfig.validate()` 增加 `max_retries >= 0`、`fetch_workers >= 1` 两条校验；`FIELD_TYPES["IntelConfig"]` 增加两个字段；`config/config.yaml` 出厂写入 `15.0 / 1 / 4` |
+| **既有契约要改** | `tests/test_fix_intel_feeds.py` 里 4 条用例断言的是旧契约（`session.max_retries == 0`）——「新闻专用会话不重试」被本轮授权推翻，这 4 条改为断言「重试次数来自配置」 |
+| **回归用例** | `tests/test_fix_intel_timeout.py`（16 条）：默认值与校验、出厂配置、会话与聚合器的装配、并发只付一个超时、串行对照、并发结果一致、坏源不带崩整批、超时重试后放弃、429 不重试、并发压力 |
+
+> **范围说明**：本轮**没有**做「按源失败退避 / 跳过」——用户只授权了上面三项。
+
+## F9（中）：模型提 `ADJUST_SL_TP`，内部枚举里根本没有这个动作，提议被静默丢弃
+
+| 项 | 内容 |
+| --- | --- |
+| **根因** | 模型侧完整支持 `ADJUST_SL_TP`：`llm/schema.py` 的 `Action` 枚举有它、`llm/prompts.py` 的系统提示词告知模型、`docs/GROK_INTEGRATION.md` 列出了它。但**内部**的 `strategy/base.py::Action` 枚举**没有**这个值，而 `decision.py::map_action()` 只认 BUY/SELL/CLOSE——于是每一条 `ADJUST_SL_TP` 提议都被 `map_action()` 降级成 **HOLD**，**静默丢弃**：模型以为自己调了止损，日志里只有一句 `model action HOLD` |
+| **实盘证据** | 2026-12-13 10:41:19，ETHUSDT 的模型提了 `ADJUST_SL_TP`——当时**没有任何**代码路径能执行它（审计表里那行 `ADJUST_SL_TP` 是**模型原始动作**，与实际执行动作不是一回事） |
+| **修复** | 内部 `Action` 增加 `ADJUST_SL_TP`；`map_action` 映射到它；`screen_decision` 给出**独立的筛查分支** `screen_adjustment()` |
+| **它不是订单** | `ADJUST_SL_TP` **不在** `Signal.is_actionable` 里（仍只有 BUY/SELL/CLOSE）→ 永远不会进入交易所/风控下单路径；回测与回放自然当 no-op。`execution/engine.py::execute()` 另加一道**防御性拒绝**（`ok=False, rule="not_an_order"`），即使有人硬塞信号也只会被拒，不会生成订单（`_build_order` 会把非 BUY 一律当 SELL，这是必须堵住的口子） |
+| **只能收紧** | 多头止损只能上移、止盈只能下移（空头相反）；与现值相等视为「没变」被拒；**放宽一律拒**。这条规则放在 `screen_decision`（确定性层）内，用 `snapshot.protective` 里的**当前**保护位判断，因此**实盘与回放口径一致** |
+| **`null` = 保持不变** | 绝不表示「移除保护」。该语义写进了系统提示词、JSON Schema 描述与文档三处 |
+| **模型得看见现值** | `MarketSnapshot` 新增 `protective` 字段并入 `to_context()`；`app.py` 每轮从 `self._protective` 注入。否则模型不知道当前止损在哪，「调整」无从谈起，收紧判定也无从下手 |
+| **执行** | 主循环在 `is_actionable` 判断**之前**拦截它，改为写回 `self._protective`（未提及的价位保持原值），并记 `protective_adjustment` 事件 + 一条 `decision` 通知；下一轮 `_protective_exits()` 用新价位判断止盈止损。app 层只做执行，**二次校验**（有持仓、方向、价位在正确一侧）后落地 |
+| **回归用例** | `tests/test_fix_adjust_sl_tp.py`（25 条）：映射、`is_actionable` 为假、筛查五类拒绝（有持仓/置信度/价位正确一侧/只能收紧/`null` 语义）、执行引擎拒绝、主循环写回与合并、空仓不生效、上下文带 `protective`、Schema 仍接受全部动作 |
+
+## 第四轮实测（2026-12-13，CPython 3.11.15）
+
+- `pytest -q`：全绿，**522 passed / 0 failed**（上一轮为 481，新增 41 条：
+  `test_fix_adjust_sl_tp.py` 25 条 + `test_fix_intel_timeout.py` 16 条）。
+- `scripts/verify.py`：退出码 0，`tests: 522 passed, 0 failed, 0 errors, 0 skipped`；
+  仿真输出 SHA-256 前缀 `0c6df5c0cbb9f7b8`（与前三轮**一致** —— F8/F9 **不进入仿真路径**：
+  仿真不抓新闻，`ADJUST_SL_TP` 在回测里是 no-op）。
+- `grokbot doctor`：退出码 **0**，`ok: true`，`warnings: []`（四个源本轮全部健康）。
+- `grokbot paper --duration 45`：退出码 **0**，`decisions=2`、`degraded_decisions=0`、
+  `orders_submitted=1`、`risk_blocks=0`、`llm_tokens=24168/2000000`、`intel_feeds=4`。
+  两条触发都是 `first evaluation (timer)`；ETHUSDT 提议 `BUY`（conf 0.58，3% 仓位）并成交。
+  本轮 45 秒窗口内**未出现超时**——但这只说明这段时间链路是通的，
+  **不能证明**「并发把 40 秒降到 31 秒」；那一条由受控时钟的并发用例验证
+  （`test_the_sources_are_fetched_in_parallel` 等），实盘效果需要真的再撞一次链路抖动才能观察。
+  > 该冒烟同样在**独立的临时工作目录**里跑，跑完即清理。
+
+> **仍待用户指示**：本轮与上一轮的改动**全部未提交、未推送**（HEAD 仍是 `ededd5b`，与 `origin/main` 一致）。

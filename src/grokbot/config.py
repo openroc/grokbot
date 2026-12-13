@@ -96,6 +96,8 @@ FIELD_TYPES: dict[str, dict[str, Any]] = {
     "IntelConfig": {
         "enabled": bool, "feeds": list, "lookback_minutes": int, "max_items": int,
         "request_timeout_s": float, "use_grok_sentiment": bool, "min_relevance": float,
+        "refresh_interval_s": float,
+        "max_retries": int, "fetch_workers": int,
         "proxy": str,
     },
     "AlertConfig": {
@@ -364,9 +366,25 @@ class IntelConfig:
     feeds: list[str] = field(default_factory=list)
     lookback_minutes: int = 120
     max_items: int = 20
-    request_timeout_s: float = 10.0
+    request_timeout_s: float = 15.0
+    #: How often a *single* feed may be retried after a timeout or a network
+    #: error.  A feed that times out once is often a tunnel that hiccuped, not
+    #: a feed that is gone, so one retry is worth it.  HTTP 429 is **not**
+    #: retried (that is handled by the per-host cool-down in the HTTP layer).
+    max_retries: int = 1
+    #: How many feeds are fetched at the same time.  The sources are fetched
+    #: concurrently, so a round where every source stalls costs one timeout
+    #: instead of one timeout per source.  ``1`` restores the serial fetch.
+    fetch_workers: int = 4
     use_grok_sentiment: bool = False
     min_relevance: float = 0.2
+    #: How often the news digest is re-fetched (seconds).  The digest is
+    #: refreshed far more often than the model is allowed to think, so this
+    #: value is the *request rate* towards the RSS sources.  A short interval
+    #: burns the sources' rate limit for nothing: a feed that answers HTTP 429
+    #: for one exit IP stays empty until the window closes, and the items that
+    #: do arrive are only read at the next evaluation.
+    refresh_interval_s: float = 300.0
     #: Proxy used for the news fetches only.  ``""`` inherits ``network.proxy``;
     #: a different value gives the feeds their own route, which matters when
     #: the model endpoint lives in the LAN but the news sites do not.
@@ -379,6 +397,12 @@ class IntelConfig:
             raise ConfigError("intel.max_items must be > 0")
         if self.request_timeout_s <= 0:
             raise ConfigError("intel.request_timeout_s must be > 0")
+        if self.max_retries < 0:
+            raise ConfigError("intel.max_retries must be >= 0")
+        if self.fetch_workers < 1:
+            raise ConfigError("intel.fetch_workers must be >= 1")
+        if self.refresh_interval_s <= 0:
+            raise ConfigError("intel.refresh_interval_s must be > 0")
 
 
 @dataclass

@@ -63,7 +63,7 @@ def _grok_session(settings: Settings):
 
 
 def _news_session(settings: Settings):
-    """Session for the news feeds: own route (``intel.proxy``), own timeout, no retries."""
+    """Session for the news feeds: own route (``intel.proxy``), own timeout and retries."""
     from .app import build_news_session
 
     return build_news_session(settings)

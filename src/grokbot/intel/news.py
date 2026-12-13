@@ -10,6 +10,7 @@ from __future__ import annotations
 import hashlib
 import re
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
@@ -362,22 +363,22 @@ class NewsAggregator:
         lookback_minutes: int = 120,
         min_relevance: float = 0.2,
         now: Callable[[], float] = time.time,
+        max_workers: int = 1,
     ) -> None:
         self.sources = list(sources or [])
         self.max_items = max_items
         self.lookback_minutes = lookback_minutes
         self.min_relevance = min_relevance
+        #: How many sources are fetched at the same time.  ``1`` keeps the
+        #: serial fetch; a higher number makes a round in which every source
+        #: stalls cost one timeout instead of one timeout per source.
+        self.max_workers = max(1, int(max_workers))
         self._now = now
 
     def collect(self) -> list[NewsItem]:
         """Return the collected items, newest first, with ``score`` filled in."""
         collected: list[NewsItem] = []
-        for source in self.sources:
-            try:
-                items = list(source.fetch(limit=self.max_items))
-            except Exception as exc:  # noqa: BLE001 - one broken feed must not break the batch
-                logger.warning("source %s failed: %s", getattr(source, "name", "?"), exc)
-                continue
+        for items in self._fetch_all():
             collected.extend(items)
 
         deduped: dict[str, NewsItem] = {}
@@ -404,6 +405,31 @@ class NewsAggregator:
         if self.max_items is not None and self.max_items >= 0:
             scored = scored[: self.max_items]
         return scored
+
+    def _fetch_all(self) -> list[list[NewsItem]]:
+        """Fetch every source and return their items, source by source.
+
+        With ``max_workers > 1`` the sources are fetched concurrently: a round
+        in which every source stalls then costs one timeout instead of one
+        timeout per source.  The order of the returned lists follows the order
+        of the sources, so the batch does not depend on which source answered
+        first.
+        """
+        if self.max_workers <= 1 or len(self.sources) <= 1:
+            return [self._fetch_source(source) for source in self.sources]
+
+        workers = min(self.max_workers, len(self.sources))
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futures = [pool.submit(self._fetch_source, source) for source in self.sources]
+            return [future.result() for future in futures]
+
+    def _fetch_source(self, source: NewsSource) -> list[NewsItem]:
+        """Fetch one source; a broken feed never breaks the batch."""
+        try:
+            return list(source.fetch(limit=self.max_items))
+        except Exception as exc:  # noqa: BLE001 - one broken feed must not break the batch
+            logger.warning("source %s failed: %s", getattr(source, "name", "?"), exc)
+            return []
 
     def relevant(self, items: Iterable[NewsItem], symbol: str) -> list[NewsItem]:
         """Return the items that are relevant for ``symbol``, most relevant first."""

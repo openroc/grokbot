@@ -132,7 +132,25 @@ intel:
   # `max_items` still caps what the model actually sees.
   lookback_minutes: 1440
   max_items: 20
-  request_timeout_s: 10.0
+  # A feed that stalls for 10 s was usually a tunnel that hiccuped, not a feed
+  # that is gone.  15 s gives a slow link more room, and the feed is retried
+  # once (see `max_retries` below) before it is given up on.
+  request_timeout_s: 15.0
+  # How often a *single* feed may be retried after a timeout or a network
+  # error.  HTTP 429 is never retried: the rate-limited host is put on a
+  # cool-down instead.
+  max_retries: 1
+  # How many feeds are fetched at the same time.  The four sources are fetched
+  # concurrently, so a round in which every source stalls costs one timeout
+  # instead of one timeout per source (4 x 15 s).  Set it to 1 for the serial
+  # fetch.
+  fetch_workers: 4
+  # How often the digest is re-fetched.  The main loop builds a snapshot every
+  # couple of seconds, so this value *is* the request rate towards the feeds:
+  # at 60 s each source was hit 60 times an hour and CoinDesk (which limits
+  # per exit IP) answered 429 over and over.  300 s cuts that by five while
+  # still refreshing well inside the evaluation cadence (900 s).
+  refresh_interval_s: 300.0
   use_grok_sentiment: false
   min_relevance: 0.2
 

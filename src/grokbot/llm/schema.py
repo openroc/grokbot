@@ -288,11 +288,18 @@ DECISION_JSON_SCHEMA: dict[str, Any] = {
             # OpenAI-compatible gateways (oneapi -> MiniMax) reject a union
             # ``type`` array but accept ``anyOf``.
             "anyOf": [{"type": "number", "exclusiveMinimum": 0}, {"type": "null"}],
-            "description": "Stop-loss price; required for BUY/SELL/CLOSE.",
+            "description": (
+                "Stop-loss price; required for BUY/SELL/CLOSE. "
+                "For ADJUST_SL_TP it is the new stop loss, and null keeps the "
+                "current one unchanged."
+            ),
         },
         "take_profit": {
             "anyOf": [{"type": "number", "exclusiveMinimum": 0}, {"type": "null"}],
-            "description": "Take-profit price; may be null.",
+            "description": (
+                "Take-profit price; may be null. For ADJUST_SL_TP it is the new "
+                "take profit, and null keeps the current one unchanged."
+            ),
         },
         "rationale": {"type": "string", "description": "Short explanation of the proposal."},
         "time_horizon": {"type": "string", "description": "Expected holding period."},

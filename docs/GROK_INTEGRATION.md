@@ -102,8 +102,8 @@ grok:
 | `symbol` | string | 非空 | 交易对，如 `BTCUSDT` |
 | `confidence` | number | `0.0 ~ 1.0`（`>1` 视为百分比） | 置信度；`0.62` = 62%，`62` 也读作 62% |
 | `position_percent` | number | `0.0 ~ 100.0` | 建议仓位占资金的**百分比**（`3` = 3%） |
-| `stop_loss` | number\|null | `> 0` | 止损价；`BUY`/`SELL`/`CLOSE` 必须有 |
-| `take_profit` | number\|null | `> 0` | 止盈价，可为 null |
+| `stop_loss` | number\|null | `> 0` | 止损价；`BUY`/`SELL`/`CLOSE` 必须有；`ADJUST_SL_TP` 中 `null` = **保持不变** |
+| `take_profit` | number\|null | `> 0` | 止盈价，可为 null；`ADJUST_SL_TP` 中 `null` = **保持不变** |
 | `rationale` | string | — | 简短理由 |
 | `time_horizon` | string | — | 预期持仓周期 |
 
@@ -161,6 +161,7 @@ You are the trade analyst of a risk-controlled trading bot.
 You never place, modify or cancel orders; deterministic risk code executes your proposals.
 Always answer with a single JSON object that matches the trading_decision schema ... and nothing else.
 BUY, SELL and CLOSE proposals require a stop_loss; HOLD and ADJUST_SL_TP do not.
+ADJUST_SL_TP re-prices the protective levels of an OPEN position: write the new stop_loss and/or take_profit and leave a level you do not want to change at null (null means 'unchanged', never 'remove the protection'). The adjustment may only tighten the protection: never move the stop loss away from the price and never move the take profit further away.
 position_percent is the size of the position as a PERCENTAGE of the bankroll: write 3 for three percent, never 0.03 for three percent; the allowed range is 0 to 100.
 confidence is a FRACTION between 0 and 1: write 0.62 for 62 percent, never 62; the allowed range is 0 to 1.
 Be conservative: keep position_percent small (1 to 5 percent is typical), never exceed the supplied risk limits, and do not invent data that is missing from the context.
@@ -345,6 +346,41 @@ Signal(action=..., token_id=symbol, price=..., confidence=...,
 
 `metadata` 里的 `stop_loss` / `take_profit` 会被 `app.py` 记为**保护价位**，
 后续由 `_protective_exits()` 在命中时强制平仓（平仓价穿越价差）。
+
+### 8.1 `ADJUST_SL_TP`：调整已有仓位的保护价位
+
+`ADJUST_SL_TP` **不是订单**，它只重新定价一个**已开仓位**的保护价位
+（止损 / 止盈）。它有独立的筛查分支（`decision.py::screen_adjustment()`），
+不走上表的 BUY / SELL / CLOSE 流程：
+
+| # | 检查 | 不通过的后果 |
+| --- | --- | --- |
+| 1 | 该 symbol **有持仓**（`snapshot.position.size != 0`） | HOLD，`no open position to adjust` |
+| 2 | `confidence >= risk.min_confidence` | HOLD，`confidence ... below minimum ...` |
+| 3 | 至少改一个价位（两个都是 `null` 等于什么都没提） | HOLD，`proposal changes no protective level` |
+| 4 | 止损 / 止盈在价格**正确一侧**（多头：止损 < 价 < 止盈；空头相反） | HOLD，`... is on the wrong side of price ...` |
+| 5 | 只能**收紧**：多头止损只能上移、止盈只能下移（空头相反）；与现值相等视为「没变」 | HOLD，`... would be loosened ...` / `... is unchanged at ...` |
+
+**`null` = 保持不变，绝不是「取消保护」。** 该语义同时写在 Schema 描述、系统提示词
+和本文档里，避免模型把 `null` 读成「把止损撤掉」。
+
+现值来自快照里的 `protective` 字段（`MarketSnapshot.protective`）——
+`app.py` 每轮从自己的保护价位簿 `self._protective` 注入，模型因此能看见
+「当前止损在哪」，「调整」才有参照系。收紧判定与实盘、回放共用同一份代码
+（`screen_decision`），因此实时与回放口径一致。
+
+调整**不会下单**：
+
+- `Action.ADJUST_SL_TP` **不在** `Signal.is_actionable` 里，因此永远不会进入
+  交易所 / 风控下单路径；回测与回放把它当作 no-op。
+- `execution/engine.py::execute()` 另有一道防御：即使有人硬把这条信号塞进来，
+  也只返回 `ok=False, rule="not_an_order"`，绝不生成订单。
+- 主循环在 `is_actionable` 判断**之前**拦截它，改为写回 `self._protective`
+  （未提及的价位保持原值），并记一条 `protective_adjustment` 事件与一条通知。
+  下一轮 `_protective_exits()` 就会用新的价位判断止盈止损。
+
+审计库里 `action` 列记的是**模型原始动作**，所以 `ADJUST_SL_TP` 行表示
+「模型提过这个提议」；真正的执行结果看同一条决策对应的日志与事件。
 
 ---
 

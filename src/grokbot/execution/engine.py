@@ -97,6 +97,15 @@ class ExecutionEngine:
         reference_price: Decimal | None = None,
     ) -> ExecutionResult:
         """Execute a signal. Never raises for expected failures."""
+        if signal.action is Action.ADJUST_SL_TP:
+            # An adjustment re-prices the protective levels of an open
+            # position.  It is handled by the trading loop and never becomes
+            # an order, so it must not reach the exchange at all.
+            return ExecutionResult(
+                ok=False,
+                reason="ADJUST_SL_TP is an internal adjustment, not an order",
+                rule="not_an_order",
+            )
         if not signal.is_actionable:
             return ExecutionResult(ok=False, reason=signal.reason or "signal is not actionable", rule="no_action")
 

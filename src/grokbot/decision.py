@@ -55,6 +55,8 @@ def map_action(action: ModelAction) -> Action:
         return Action.SELL
     if action is ModelAction.CLOSE:
         return Action.CLOSE
+    if action is ModelAction.ADJUST_SL_TP:
+        return Action.ADJUST_SL_TP
     return Action.HOLD
 
 
@@ -96,6 +98,88 @@ def take_profit_on_correct_side(action: Action, price: Decimal, take_profit: flo
     return True
 
 
+def position_size(snapshot: MarketSnapshot) -> float:
+    """Return the signed size of the position carried by ``snapshot``.
+
+    ``0`` means *flat*: there is nothing to protect and nothing to adjust.
+    """
+    try:
+        return float(snapshot.position.get("size", 0.0) or 0.0)
+    except (AttributeError, TypeError, ValueError):
+        return 0.0
+
+
+def adjustment_side_is_correct(
+    position_size_: float,
+    price: Decimal,
+    stop_loss: float | None,
+    take_profit: float | None,
+) -> str:
+    """Check that the proposed levels protect the position.
+
+    Returns an empty string when the levels sit on the correct side of the
+    price and the reason otherwise.  The side depends on the direction of the
+    position: a long position is protected by a stop loss *below* and a take
+    profit *above* the price, a short position the other way round.
+    """
+    if position_size_ == 0:
+        return "there is no open position to adjust"
+    long = position_size_ > 0
+    if stop_loss is not None:
+        stop = Decimal(str(stop_loss))
+        if long and stop >= price:
+            return f"stop loss {stop_loss} is on the wrong side of price {price}"
+        if not long and stop <= price:
+            return f"stop loss {stop_loss} is on the wrong side of price {price}"
+    if take_profit is not None:
+        target = Decimal(str(take_profit))
+        if long and target <= price:
+            return f"take profit {take_profit} is on the wrong side of price {price}"
+        if not long and target >= price:
+            return f"take profit {take_profit} is on the wrong side of price {price}"
+    return ""
+
+
+def adjustment_tightens(
+    position_size_: float,
+    protective: Mapping[str, float],
+    stop_loss: float | None,
+    take_profit: float | None,
+) -> str:
+    """Check that the proposal does not loosen the existing protection.
+
+    Returns an empty string when the proposal tightens the protection (or
+    when there is nothing to loosen yet) and the reason otherwise.
+
+    A model may only ever *improve* the protection of an open position: the
+    stop loss may not be moved away from the price and the take profit may
+    not be moved further away.  A proposal that would widen the risk is
+    rejected - the model cannot talk the bot into a wider stop.
+    """
+    long = position_size_ > 0
+    current_stop = protective.get("stop_loss")
+    if stop_loss is not None and current_stop is not None:
+        new_stop = float(stop_loss)
+        old_stop = float(current_stop)
+        if new_stop == old_stop:
+            return f"stop loss is unchanged at {old_stop}"
+        if long and new_stop < old_stop:
+            return f"stop loss would be loosened ({old_stop} -> {new_stop})"
+        if not long and new_stop > old_stop:
+            return f"stop loss would be loosened ({old_stop} -> {new_stop})"
+    current_target = protective.get("take_profit")
+    if take_profit is not None and current_target is not None:
+        new_target = float(take_profit)
+        old_target = float(current_target)
+        if new_target == old_target:
+            return f"take profit is unchanged at {old_target}"
+        if long and new_target > old_target:
+            return f"take profit would be moved away ({old_target} -> {new_target})"
+        if not long and new_target < old_target:
+            return f"take profit would be moved away ({old_target} -> {new_target})"
+    return ""
+
+
 def size_weight(position_percent: float, risk: RiskConfig) -> float:
     """Map the requested position size onto the order size.
 
@@ -130,6 +214,76 @@ def hold_signal(
     )
 
 
+def screen_adjustment(
+    decision: TradingDecision, snapshot: MarketSnapshot, risk: RiskConfig
+) -> Signal:
+    """Screen an ``ADJUST_SL_TP`` proposal.
+
+    An adjustment re-prices the protective levels (stop loss / take profit)
+    of an **open** position.  It is never an order: the signal carries the
+    new levels and the trading loop applies them to its protective book.
+
+    The rules are deliberately strict:
+
+    * there must be an open position to adjust,
+    * the confidence must clear the usual threshold,
+    * at least one level must be proposed - ``null`` means *unchanged*, never
+      *remove the protection*,
+    * the levels must sit on the correct side of the current price,
+    * the proposal may only **tighten** the protection.
+    """
+    symbol = snapshot.symbol
+    size = position_size(snapshot)
+    if size == 0:
+        return hold_signal(symbol, "no open position to adjust", decision)
+
+    if decision.confidence < risk.min_confidence:
+        return hold_signal(
+            symbol,
+            f"confidence {decision.confidence:.2f} below minimum {risk.min_confidence:.2f}",
+            decision,
+        )
+
+    if decision.stop_loss is None and decision.take_profit is None:
+        return hold_signal(symbol, "proposal changes no protective level", decision)
+
+    price = snapshot.price
+    if price is None:
+        return hold_signal(symbol, "no price for the protective levels", decision)
+
+    reason = adjustment_side_is_correct(size, price, decision.stop_loss, decision.take_profit)
+    if reason:
+        return hold_signal(symbol, reason, decision)
+
+    reason = adjustment_tightens(
+        size, snapshot.protective, decision.stop_loss, decision.take_profit
+    )
+    if reason:
+        return hold_signal(symbol, reason, decision)
+
+    metadata = {
+        "rationale": decision.rationale,
+        "time_horizon": decision.time_horizon,
+        "position_percent": 0.0,
+        "stop_loss": decision.stop_loss,
+        "take_profit": decision.take_profit,
+        "model_action": decision.action.value,
+        "decision_id": uuid.uuid4().hex,
+        "previous_stop_loss": snapshot.protective.get("stop_loss"),
+        "previous_take_profit": snapshot.protective.get("take_profit"),
+    }
+    return Signal(
+        action=Action.ADJUST_SL_TP,
+        token_id=symbol,
+        price=price,
+        confidence=decision.confidence,
+        size_weight=0.0,
+        reason=decision.rationale or "grok ADJUST_SL_TP",
+        strategy="grok",
+        metadata=metadata,
+    )
+
+
 def screen_decision(
     decision: TradingDecision, snapshot: MarketSnapshot, risk: RiskConfig
 ) -> Signal:
@@ -147,6 +301,11 @@ def screen_decision(
     action = map_action(decision.action)
     if action is Action.HOLD:
         return hold_signal(symbol, f"model action {decision.action.value}", decision)
+
+    if action is Action.ADJUST_SL_TP:
+        # An adjustment is not an order: it only re-prices the protective
+        # levels of an open position, so it gets its own screening rules.
+        return screen_adjustment(decision, snapshot, risk)
 
     if decision.confidence < risk.min_confidence:
         return hold_signal(

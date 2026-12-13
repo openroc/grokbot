@@ -52,13 +52,17 @@ grokbot doctor
 `intel.enabled` 为真且配了 feed 时，还会逐个探活每个源，检查项形如
 `feed-cointelegraph.com`（源名取 URL 主机名）。探活走的是**新闻专用路由**
 （`intel.proxy`，未配置则继承 `network.proxy`）、超时取 `intel.request_timeout_s`、
-不重试，与交易循环里抓新闻用的传输完全一致。探活**不只看状态码**，还会用生产解析器
-把正文解析一遍，检查项会给出条数（例如
+重试次数取 `intel.max_retries`（出厂 1），与交易循环里抓新闻用的传输完全一致。
+探活**不只看状态码**，还会用生产解析器把正文解析一遍，检查项会给出条数（例如
 `HTTP 200, 52705 bytes, 30 item(s)`）；「200 但正文是拦截页 / 空 feed」会被判为
 该项失败（`no parsable item`），因为模型上下文里其实没有这个源的内容。
 **单个 feed 失败只进 `warnings`**，
 不影响整体 `ok` 与退出码——一个新闻源挂掉不应该让交易所、模型或风控网关跟着判失败。
 `doctor` 的输出里 `warnings: [...]` 列出失败的源名。
+
+> **探活是逐源串行的**：每个源按自己的超时与重试预算走完再探下一个（一个挂掉的源最坏
+> `2 × 15 秒`）。四个源全挂时 `doctor` 最坏要等 **≈2 分钟**——这是有意的：探活要拿到
+> 每个源的真实内容（而不是一个 200），串行才不会把出口代理打爆。
 
 另有一项 `intel-route`：打印新闻实际走的路由（例如 `feed route: socks5h://127.0.0.1:1080`）。
 当路由是 `socks5://` 时该项 `ok: false`——**本机 DNS 会先解析域名**，
@@ -333,14 +337,50 @@ grokbot kill-switch toggle
   靠 `intel.feeds` 里的冗余源兜底。
 - **缓解**：降低 `triggers.max_evaluations_per_hour`（少问几次）、
   调大 `network.rate_limit_cooldown_s`（更久不打扰它）、或换一条出口路由。
+- **新闻源被限流时，先看 `intel.refresh_interval_s`**：这个值就是**对 RSS 源的请求频率**
+  （主循环每 2 秒构建一次快照，摘要按这个间隔重抓）。出厂 300 秒 = 每源每小时 12 次；
+  曾经硬编码的 60 秒 = 每源每小时 60 次，而模型最多 900 秒才读一次摘要——多出来的请求
+  纯属浪费，还把限流窗口越推越长。日志里 429 的时间戳间隔正好等于刷新间隔时，就是它。
 - 冷却期内决策会降级成 `DEGRADED`（不出单），冷却结束并成功一次后自动恢复。
 
-### 7.6 进程异常退出
+### 7.6 新闻源读取超时（read timeout）
+
+日志出现 `HTTP timeout (attempt 1/2) GET <feed>` 或
+`feed fetch failed for source=<host>: timeout after 15.0s` 时，说明**出口链路**
+（通常是 SOCKS 代理）在那一轮整体卡住——实测（2026-12-13 10:30、10:40）四个源
+**同时**以 `read timeout=10.0` 失败，而不是某个源变慢。
+
+- **代价**：四个源是**并发**抓取的（`intel.fetch_workers`，出厂 4），所以一轮只付
+  **一个**超时，而不是四个；出厂配置下最坏 ≈ 15 秒 + 一次退避 ≈ 31 秒。
+  串行时同样的故障要 4 × 15 = 60 秒。
+- **重试**：单个源超时或网络错误会重试 `intel.max_retries` 次（出厂 1，即最多 2 次尝试）；
+  **HTTP 429 不重试**（见 §7.5）。
+- **排查**：代理进程是否活着、`intel.proxy` 是否是 `socks5h://`（见 §2 的 `intel-route`）、
+  代理出口 IP 是否被新闻站针对。
+- **缓解**：调大 `intel.request_timeout_s`（给慢链路更多余量）、调小 `intel.fetch_workers`
+  （回到串行，减轻单连接压力）、或换一条出口路由。
+
+### 7.7 进程异常退出
 
 主循环对单轮异常是**容错**的：捕获异常 → 记 `trading_cycle` 错误 → 继续下一轮。
 真正会终止进程的是 `KeyboardInterrupt`（Ctrl+C）。
 
 退出时 `shutdown()` 会：撤销所有未完成订单 → 关闭录制库 → 关闭审计库 → 关闭 HTTP 会话。
+
+### 7.8 模型提议 `ADJUST_SL_TP`（调整止损 / 止盈）
+
+`ADJUST_SL_TP` **不是订单**：它只重新定价一个已开仓位的保护价位，不下单、不改仓位。
+
+| 日志 | 含义 |
+| --- | --- |
+| `adjusted protective levels for BTCUSDT: stop_loss 47690.0 -> 47750.0, ...` | 调整**已生效**，写回保护价位簿，下一轮即按新价位判断止盈止损 |
+| `proposal for BTCUSDT rejected: ...` + 原因里带 `would be loosened` / `is on the wrong side` / `no open position to adjust` | 提议**被拒**（放宽保护、价位在价格错误一侧、没有持仓） |
+| 审计库 `decisions.action = ADJUST_SL_TP` | 模型**提过**这个动作；是否生效看日志 |
+
+- 该动作**只在有持仓时**可用，且只能**收紧**：多头止损只能上移、止盈只能下移。
+- `null` 表示**保持不变**，不是「取消保护」。
+- 生效时会发一条 `decision` 通知与一条 `protective_adjustment` 事件。
+- 详细规则见 `docs/GROK_INTEGRATION.md` §8.1。
 
 ---
 

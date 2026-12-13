@@ -1,6 +1,6 @@
 # grokbot verification report
 
-- Generated: `2026-12-12T16:21:52+00:00`
+- Generated: `2026-12-13T05:30:23+00:00`
 - Python: `3.11.15`
 - Platform: `Windows 10 (AMD64)`
 - Command: `python scripts/verify.py`
@@ -10,12 +10,12 @@
 | metric | value |
 | --- | --- |
 | exit code | 0 |
-| tests collected | 477 |
-| passed | 477 |
+| tests collected | 522 |
+| passed | 522 |
 | failed | 0 |
 | errors | 0 |
 | skipped | 0 |
-| duration | 7.542 s |
+| duration | 11.521 s |
 
 ### Test files
 
@@ -30,9 +30,11 @@
 | `tests/test_decision.py` | 14/14 passed | |
 | `tests/test_engine.py` | 9/9 passed | |
 | `tests/test_features.py` | 10/10 passed | |
+| `tests/test_fix_adjust_sl_tp.py` | 25/25 passed | |
 | `tests/test_fix_confidence_percent.py` | 12/12 passed | |
 | `tests/test_fix_context_sizing.py` | 14/14 passed | |
-| `tests/test_fix_intel_feeds.py` | 33/33 passed | |
+| `tests/test_fix_intel_feeds.py` | 37/37 passed | |
+| `tests/test_fix_intel_timeout.py` | 16/16 passed | |
 | `tests/test_fix_intel_triggers.py` | 11/11 passed | |
 | `tests/test_fix_killswitch.py` | 7/7 passed | |
 | `tests/test_fix_llm_http.py` | 36/36 passed | |

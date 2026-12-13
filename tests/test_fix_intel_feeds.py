@@ -59,14 +59,14 @@ def test_merge_env_applies_the_news_proxy_override(monkeypatch):
 
 
 def test_news_session_is_always_its_own_session(settings, tmp_path):
-    """The news layer never shares the exchange session: own timeout, no retries."""
+    """The news layer never shares the exchange session: own timeout, own retries."""
     settings.network.proxy = ""
     settings.intel.proxy = ""
     app = _make_app(settings, tmp_path)
     session = app._news_session()
     assert session is not app.session
     assert session.timeout_s == settings.intel.request_timeout_s
-    assert session.max_retries == 0
+    assert session.max_retries == settings.intel.max_retries
     assert session in app._owned_sessions
 
 
@@ -86,15 +86,16 @@ def test_news_session_inherits_the_network_proxy(settings, tmp_path):
     app = _make_app(settings, tmp_path)
     session = app._news_session()
     assert session.proxy == PROXY
-    assert session.max_retries == 0
+    assert session.max_retries == settings.intel.max_retries
 
 
 def test_a_dead_feed_cannot_stall_the_trading_loop(settings, tmp_path):
-    """One attempt per feed: the loop pays one timeout, not the whole retry policy."""
+    """A feed gets its own small retry budget, never the network one."""
     settings.network.max_retries = 3
     settings.intel.request_timeout_s = 5.0
+    settings.intel.max_retries = 1
     session = app_module.build_news_session(settings)
-    assert session.max_retries == 0
+    assert session.max_retries == 1
     assert session.timeout_s == 5.0
 
 
@@ -125,7 +126,7 @@ def test_cli_news_session_uses_the_dedicated_news_transport():
     settings.intel.proxy = OTHER_PROXY
     session = cli_module._news_session(settings)
     assert session.proxy == OTHER_PROXY
-    assert session.max_retries == 0
+    assert session.max_retries == settings.intel.max_retries
     assert session.timeout_s == settings.intel.request_timeout_s
     session.close()
 
@@ -436,12 +437,12 @@ def test_the_news_digest_is_refreshed_after_the_refresh_interval(
     assert calls["n"] == 1
 
     # Inside the refresh interval the cached digest is reused ...
-    clock["t"] += app_module.NEWS_REFRESH_S / 2
+    clock["t"] += settings.intel.refresh_interval_s / 2
     app._refresh_news()
     assert calls["n"] == 1
 
     # ... but a non-empty cache must not stop the next refresh.
-    clock["t"] += app_module.NEWS_REFRESH_S
+    clock["t"] += settings.intel.refresh_interval_s
     app._refresh_news()
     assert calls["n"] == 2
 
@@ -468,7 +469,7 @@ def test_the_news_digest_is_refetched_after_a_failed_round(settings, monkeypatch
     monkeypatch.setattr(app_module.time, "monotonic", lambda: clock["t"])
 
     assert app._refresh_news() == []
-    clock["t"] += app_module.NEWS_REFRESH_S
+    clock["t"] += settings.intel.refresh_interval_s
     assert app._refresh_news() == []
     assert calls["n"] == 2
 
@@ -522,3 +523,68 @@ def test_shipped_configuration_uses_a_lookback_that_keeps_the_slow_sources():
     config_path = Path(__file__).resolve().parents[1] / "config" / "config.yaml"
     raw = yaml.safe_load(config_path.read_text(encoding="utf-8"))
     assert raw["intel"]["lookback_minutes"] == 1440
+
+
+# -- the news refresh interval is a configuration value -----------------------
+
+
+def test_the_news_refresh_interval_defaults_to_five_minutes():
+    """Fetching every 60 s hammered the feeds 15x harder than they are read."""
+    assert IntelConfig().refresh_interval_s == 300.0
+
+
+def test_the_news_refresh_interval_comes_from_the_configuration(
+    settings, monkeypatch, tmp_path
+):
+    """The digest must not be re-fetched before the configured interval."""
+    settings.intel.enabled = True
+    settings.intel.feeds = list(FEEDS)
+    settings.intel.refresh_interval_s = 900.0
+    app = _make_app(settings, tmp_path)
+
+    calls = {"n": 0}
+
+    class _CountingNews:
+        def collect(self):
+            calls["n"] += 1
+            return [object()]
+
+        def relevant(self, items, symbol):
+            return items
+
+    app.news = _CountingNews()
+
+    clock = {"t": 1000.0}
+    monkeypatch.setattr(app_module.time, "monotonic", lambda: clock["t"])
+
+    app._refresh_news()
+    assert calls["n"] == 1
+
+    # 60 s would have been a refresh with the old hard coded constant.
+    clock["t"] += 60.0
+    app._refresh_news()
+    assert calls["n"] == 1
+
+    clock["t"] += 900.0
+    app._refresh_news()
+    assert calls["n"] == 2
+
+
+def test_a_non_positive_news_refresh_interval_is_rejected():
+    from grokbot.config import ConfigError
+
+    with pytest.raises(ConfigError):
+        IntelConfig(refresh_interval_s=0.0).validate()
+    with pytest.raises(ConfigError):
+        IntelConfig(refresh_interval_s=-1.0).validate()
+
+
+def test_the_shipped_configuration_slows_the_news_fetches_down():
+    """60 s per feed and hour is what pushed CoinDesk into the 429 window."""
+    from pathlib import Path
+
+    import yaml
+
+    config_path = Path(__file__).resolve().parents[1] / "config" / "config.yaml"
+    raw = yaml.safe_load(config_path.read_text(encoding="utf-8"))
+    assert raw["intel"]["refresh_interval_s"] == 300.0

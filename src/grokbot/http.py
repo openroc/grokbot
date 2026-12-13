@@ -229,6 +229,14 @@ class ResilientSession:
         if proxy:
             self.session.proxies.update({"http": proxy, "https": proxy})
         self.stats = {"requests": 0, "retries": 0, "failures": 0}
+        #: The counters are read by the doctor and written by the request
+        #: threads (the news fetches run concurrently), so they are guarded.
+        self._stats_lock = threading.Lock()
+
+    def _count(self, name: str, amount: int = 1) -> None:
+        """Increase one of the counters thread-safely."""
+        with self._stats_lock:
+            self.stats[name] = self.stats.get(name, 0) + amount
 
     # -- public API --------------------------------------------------------
     def get(self, url: str, params: Mapping[str, Any] | None = None, **kwargs: Any) -> Response:
@@ -268,7 +276,7 @@ class ResilientSession:
         # a rate limiter is to stop talking to it.
         cooling = self._cooldown_remaining(host)
         if cooling > 0:
-            self.stats["failures"] += 1
+            self._count("failures")
             raise RateLimitError(
                 f"rate limited by {safe_url} (HTTP 429): cooling down for {cooling:.0f}s"
             )
@@ -310,7 +318,7 @@ class ResilientSession:
                     headers=dict(raw.headers),
                     elapsed_s=elapsed,
                 )
-                self.stats["requests"] += 1
+                self._count("requests")
                 if raw.status_code < 400:
                     breaker.record_success()
                     self._clear_rate_limit(host)
@@ -320,7 +328,7 @@ class ResilientSession:
                     # the middle of a decision only wastes the model's budget.
                     cooldown = self._note_rate_limit(host, raw.headers.get("Retry-After"))
                     breaker.record_failure()
-                    self.stats["failures"] += 1
+                    self._count("failures")
                     logger.warning(
                         "HTTP 429 from %s %s - cooling down for %.0fs (no immediate retry)",
                         method, safe_url, cooldown,
@@ -329,7 +337,7 @@ class ResilientSession:
                         f"rate limited by {safe_url} (HTTP 429); cooling down for {cooldown:.0f}s"
                     )
                 if raw.status_code in RETRYABLE_STATUS and attempt < self.max_retries:
-                    self.stats["retries"] += 1
+                    self._count("retries")
                     delay = self._backoff(attempt, raw.headers.get("Retry-After"))
                     logger.warning(
                         "HTTP %s from %s %s - retrying in %.2fs (attempt %d/%d)",
@@ -349,10 +357,10 @@ class ResilientSession:
                 )
 
             if attempt < self.max_retries:
-                self.stats["retries"] += 1
+                self._count("retries")
                 self._sleep(self._backoff(attempt))
 
-        self.stats["failures"] += 1
+        self._count("failures")
         breaker.record_failure()
         raise last_error or TransportError(f"request failed: {method} {safe_url}")
 

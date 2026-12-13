@@ -23,6 +23,13 @@ class Action(str, Enum):
     SELL = "SELL"
     CLOSE = "CLOSE"  # flatten the position in this token
     HOLD = "HOLD"
+    #: Move the protective levels (stop loss / take profit) of an **open**
+    #: position.  This is *not* an order: it never reaches the exchange and
+    #: never sizes anything - it only re-prices the levels the trading loop
+    #: watches.  It is deliberately **not** part of
+    #: :attr:`Signal.is_actionable`, so the execution engine cannot turn it
+    #: into a trade.
+    ADJUST_SL_TP = "ADJUST_SL_TP"
 
 
 @dataclass
