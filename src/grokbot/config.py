@@ -368,10 +368,15 @@ class IntelConfig:
     max_items: int = 20
     request_timeout_s: float = 15.0
     #: How often a *single* feed may be retried after a timeout or a network
-    #: error.  A feed that times out once is often a tunnel that hiccuped, not
-    #: a feed that is gone, so one retry is worth it.  HTTP 429 is **not**
-    #: retried (that is handled by the per-host cool-down in the HTTP layer).
-    max_retries: int = 1
+    #: error.  The default is **0** (no retry): the news fetch runs *inside* the
+    #: trading loop, so a retry doubles the time the loop is blocked - a round
+    #: in which every source stalls costs one timeout (15 s) without a retry and
+    #: two of them plus a back-off (about 31 s) with one.  A feed that times out
+    #: once is often a tunnel that hiccuped, so raising this to 1 is a sensible
+    #: option when the loop may afford the stall.  HTTP 429 is **not** retried
+    #: in any case (that is handled by the per-host cool-down in the HTTP
+    #: layer).
+    max_retries: int = 0
     #: How many feeds are fetched at the same time.  The sources are fetched
     #: concurrently, so a round where every source stalls costs one timeout
     #: instead of one timeout per source.  ``1`` restores the serial fetch.

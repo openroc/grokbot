@@ -133,13 +133,15 @@ intel:
   lookback_minutes: 1440
   max_items: 20
   # A feed that stalls for 10 s was usually a tunnel that hiccuped, not a feed
-  # that is gone.  15 s gives a slow link more room, and the feed is retried
-  # once (see `max_retries` below) before it is given up on.
+  # that is gone.  15 s gives a slow link more room.
   request_timeout_s: 15.0
   # How often a *single* feed may be retried after a timeout or a network
-  # error.  HTTP 429 is never retried: the rate-limited host is put on a
-  # cool-down instead.
-  max_retries: 1
+  # error.  0 = no retry: the fetch runs inside the trading loop, so a retry
+  # doubles the time the loop is blocked (one timeout = 15 s, one retry plus
+  # back-off = about 31 s).  Raise it to 1 when the loop may afford the stall.
+  # HTTP 429 is never retried: the rate-limited host is put on a cool-down
+  # instead.
+  max_retries: 0
   # How many feeds are fetched at the same time.  The four sources are fetched
   # concurrently, so a round in which every source stalls costs one timeout
   # instead of one timeout per source (4 x 15 s).  Set it to 1 for the serial

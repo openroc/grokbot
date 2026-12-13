@@ -326,8 +326,9 @@ See [`docs/TESTING.md`](docs/TESTING.md).
   proxy while a news site may require one. `grokbot doctor` probes every configured
   feed and lists a source that fails under `warnings` — an unreachable feed is reported
   but never fails the environment check as a whole. News fetching uses its own transport
-  (own timeout `intel.request_timeout_s`, at most `intel.max_retries` retries per feed — a
-  timeout or a network error is retried, an HTTP 429 never is), and the configured feeds are
+  (own timeout `intel.request_timeout_s`, at most `intel.max_retries` retries per feed —
+  `0` by default, because the fetch runs inside the trading loop and a retry doubles the
+  time the loop is blocked; an HTTP 429 is never retried), and the configured feeds are
   fetched **concurrently** (`intel.fetch_workers`, four by default) so a round in which the
   whole exit link stalls costs one timeout instead of one timeout per feed. A dead feed
   therefore costs one timeout per evaluation instead of stalling the trading loop. With `intel.enabled=true` and an

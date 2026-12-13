@@ -645,14 +645,15 @@ $env:PYTHONPATH="$w\src"
 | --- | --- |
 | **根因** | `build_news_session()` 硬编码 `max_retries=0`（新闻专用会话**不重试**）；`NewsAggregator.collect()` **逐个**串行抓取四个源；`intel.request_timeout_s` 默认 10 秒。三者叠加 |
 | **后果** | 「所有源都卡住」的一轮 = `4 × 10 s` = **40 秒**全花在主循环里；10 秒的读超时对慢代理链路几乎没有余量，一次抖动就判死刑（重试=0，连一次机会都没有） |
-| **修复（三项，均可配置）** | ① `intel.request_timeout_s` 默认 **10.0 → 15.0**；② 新增 **`intel.max_retries`（默认 1）**——只对**超时/网络错误**重试，**HTTP 429 仍然绝不重试**（429 是独立分支，走按 host 的冷却语义，不动）；③ 新增 **`intel.fetch_workers`（默认 4）**——四个源**并发**抓取 |
-| **并发后的墙钟** | 从 `4 × 超时` 降到 `≈ 1 × 超时 + 退避`：出厂配置下最坏 ≈ **31 秒**（15 秒超时 + 一次退避 + 重试）。串行时同样故障要 60 秒 |
+| **修复（三项，均可配置）** | ① `intel.request_timeout_s` 默认 **10.0 → 15.0**；② 新增 **`intel.max_retries`**——只对**超时/网络错误**重试，**HTTP 429 仍然绝不重试**（429 是独立分支，走按 host 的冷却语义，不动）；③ 新增 **`intel.fetch_workers`（默认 4）**——四个源**并发**抓取 |
+| **并发后的墙钟** | 从 `4 × 超时` 降到 `≈ 1 × 超时`：出厂配置（`max_retries: 0`）下最坏 ≈ **15 秒**，旧代码是 40 秒。**加一次重试会把它翻倍到 ≈31 秒**——新闻抓取跑在主循环里，重试的代价直接落在交易循环上 |
+| **重试默认值的最终取舍** | 出厂 **`max_retries: 0`（不重试）**。理由见「第五小节」：实盘测得一次重试让主循环停顿 31 秒，而收益只是「隧道抖一下」的源偶尔能救回来。调到 `1` 即可恢复该行为 |
 | **并发不改变语义** | 结果仍按**源的配置顺序**拼接，因此一轮的内容与串行时**逐条一致**（`test_the_parallel_fetch_returns_the_same_items_as_the_serial_one`）；单个源失败只影响它自己（该源视为无条目），不会带崩整批 |
-| **线程安全** | 四个线程共享一个 `ResilientSession`：`RateLimiter` 与 `CircuitBreaker` 本来就有锁，429 冷却字典有 `_rate_limit_lock`；**计数器原本没有锁**，已加 `_stats_lock` + `_count()`（6 处 `self.stats[...] += 1` 全部改掉）。另有一条并发压力用例（6 线程 / 100 次成功 + 1 次 429 + 1 次超时）验证计数不丢、429 只发一次、超时重试恰好两次 |
+| **线程安全** | 四个线程共享一个 `ResilientSession`：`RateLimiter` 与 `CircuitBreaker` 本来就有锁，429 冷却字典有 `_rate_limit_lock`；**计数器原本没有锁**，已加 `_stats_lock` + `_count()`（6 处 `self.stats[...] += 1` 全部改掉）。另有一条并发压力用例（6 线程 / 100 次成功 + 1 次 429 + 1 次超时）验证计数不丢、429 只发一次、超时的重试次数严格等于配置值 |
 | **已知边界** | `requests.Session` 官方不保证线程安全。这里依赖 urllib3 连接池的线程安全性、cookie jar 自带锁，以及本系统只做**无状态 GET**（不写 cookie、不改共享 header）；**真实网络上的并发尚未专门验证**（压力用例用的是假会话） |
-| **配置是唯一真源** | `IntelConfig.validate()` 增加 `max_retries >= 0`、`fetch_workers >= 1` 两条校验；`FIELD_TYPES["IntelConfig"]` 增加两个字段；`config/config.yaml` 出厂写入 `15.0 / 1 / 4` |
+| **配置是唯一真源** | `IntelConfig.validate()` 增加 `max_retries >= 0`、`fetch_workers >= 1` 两条校验；`FIELD_TYPES["IntelConfig"]` 增加两个字段；`config/config.yaml` 出厂写入 `15.0 / 0 / 4` |
 | **既有契约要改** | `tests/test_fix_intel_feeds.py` 里 4 条用例断言的是旧契约（`session.max_retries == 0`）——「新闻专用会话不重试」被本轮授权推翻，这 4 条改为断言「重试次数来自配置」 |
-| **回归用例** | `tests/test_fix_intel_timeout.py`（16 条）：默认值与校验、出厂配置、会话与聚合器的装配、并发只付一个超时、串行对照、并发结果一致、坏源不带崩整批、超时重试后放弃、429 不重试、并发压力 |
+| **回归用例** | `tests/test_fix_intel_timeout.py`（18 条）：默认值与校验、出厂配置、会话与聚合器的装配、**出厂不重试（卡住的源只付一次超时）**、重试开启时的超时重试后放弃、429 不重试、并发只付一个超时、串行对照、并发结果一致、坏源不带崩整批、并发压力 |
 
 > **范围说明**：本轮**没有**做「按源失败退避 / 跳过」——用户只授权了上面三项。
 
@@ -672,9 +673,9 @@ $env:PYTHONPATH="$w\src"
 
 ## 第四轮实测（2026-12-13，CPython 3.11.15）
 
-- `pytest -q`：全绿，**522 passed / 0 failed**（上一轮为 481，新增 41 条：
-  `test_fix_adjust_sl_tp.py` 25 条 + `test_fix_intel_timeout.py` 16 条）。
-- `scripts/verify.py`：退出码 0，`tests: 522 passed, 0 failed, 0 errors, 0 skipped`；
+- `pytest -q`：全绿，**524 passed / 0 failed**（上一轮为 481，新增 43 条：
+  `test_fix_adjust_sl_tp.py` 25 条 + `test_fix_intel_timeout.py` 18 条）。
+- `scripts/verify.py`：退出码 0，`tests: 524 passed, 0 failed, 0 errors, 0 skipped`；
   仿真输出 SHA-256 前缀 `0c6df5c0cbb9f7b8`（与前三轮**一致** —— F8/F9 **不进入仿真路径**：
   仿真不抓新闻，`ADJUST_SL_TP` 在回测里是 no-op）。
 - `grokbot doctor`：退出码 **0**，`ok: true`，`warnings: []`（四个源本轮全部健康）。
@@ -686,4 +687,50 @@ $env:PYTHONPATH="$w\src"
   （`test_the_sources_are_fetched_in_parallel` 等），实盘效果需要真的再撞一次链路抖动才能观察。
   > 该冒烟同样在**独立的临时工作目录**里跑，跑完即清理。
 
-> **仍待用户指示**：本轮与上一轮的改动**全部未提交、未推送**（HEAD 仍是 `ededd5b`，与 `origin/main` 一致）。
+> **提交状态**：前三轮 + 第四轮的改动已提交为 `861e505`
+> （`feat(intel,decision): concurrent news fetching with retries and executable ADJUST_SL_TP`），
+> **仍未推送**（`origin/main` 还停在 `ededd5b`）。
+
+---
+
+# 实盘观察与重试默认值的最终取舍（2026-12-13，13:34–13:40）
+
+用户用**本轮的新代码**重启了一轮 paper（13:34:19 起），日志同时验证了改动与暴露了一个取舍。
+
+## 改动确实生效（时间戳证据）
+
+| 项 | 实测 | 旧行为（同一份日志的 12:10–12:16 段） |
+| --- | --- | --- |
+| 四源并发 | 四个源在 `13:39:35.814 / .814 / .815 / .815` **同一毫秒**超时 | `12:10:58 → 12:11:08 → 12:11:19`，每源各占 10 秒、错开失败 |
+| 重试 | `attempt 1/2` → `attempt 2/2` | `attempt 1/1`，一次就放弃 |
+| 超时 | `timeout after 15.0s` | `10.0s` |
+
+## 取舍：一次重试 = 主循环多停 16 秒
+
+该轮心跳从 `13:39:08` 跳到 `13:39:51`（常规 31 秒）——新闻这一轮把主循环**堵了 ≈31 秒**
+（第 1 次尝试 15 s + 退避 0.8 s + 第 2 次尝试 15 s）。
+
+| 组合 | 四源全挂时一轮的墙钟 |
+| --- | --- |
+| 旧代码（串行 + 10 s + 不重试） | **40 秒** |
+| 新代码（并发 + 15 s + 重试 1 次） | **31 秒** |
+| 新代码（并发 + 15 s + **不重试**） | **15 秒** |
+
+也就是说：**并发省下的是「成功路径」和「单源失败」；重试又把省下来的时间还回去**。
+用户据此拍板：**`intel.max_retries` 出厂改为 0（不重试）**，一轮最坏 15 秒。
+该项仍可配置——调到 `1` 即可让「隧道抖一下」的源有第二次机会。
+
+## 另一件事：两次降级来自模型网关，不是新闻
+
+```
+13:34:23 HTTP 429 from POST http://192.168.3.80:4000/v1/chat/completions - cooling down for 60s
+13:34:24 grok decision degraded: rate limited by http://192.168.3.80:4000/v1/chat/completions (HTTP 429)
+```
+
+这是**模型网关**（局域网 oneapi）限流：BTCUSDT 的首次评估撞上 429，ETHUSDT 的首次评估
+紧接着被 60 秒冷却**本地拒绝**（一个网络请求都没发）。同样的模式在旧进程的 12:21:18
+也出现过一次 → 上游 oneapi 配额问题，与本轮改动无关。所以该轮 `positions=0 / orders=0`
+是被网关限流挡住的，不是风控、也不是新代码的问题。
+
+顺带一条历史证据：旧进程 12:11:30 的 `proposal for ETHUSDT rejected: model action ADJUST_SL_TP`
+正是 F9「静默丢弃」的症状；新代码下这条提议会走真正的筛查（收紧-only + `null`=不变）。

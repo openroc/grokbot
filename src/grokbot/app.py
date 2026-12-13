@@ -170,15 +170,16 @@ def build_news_session(settings: Settings) -> ResilientSession:
 
     The news fetches run **inside** the trading loop, so they must not stall
     it: the session uses the (shorter) ``intel.request_timeout_s`` instead of
-    the network timeout and allows ``intel.max_retries`` retries per feed (so
-    ``1`` means one retry, i.e. two attempts in the worst case).  A feed that
-    times out once is usually a tunnel that hiccuped, so one retry is worth it;
-    the per-host circuit breaker makes the following evaluations fail
-    immediately.  ``intel.proxy`` decides the route; it is separate from the
-    model route on purpose: a news site blocked on the direct route may still
-    be reachable through a proxy, while the model gateway usually must not go
-    through one.  A feed that answers with HTTP 429 is put on a cool-down
-    instead of being retried, so a rate-limited site is left alone.
+    the network timeout and allows ``intel.max_retries`` retries per feed
+    (``0`` by default, so a stalled feed costs exactly one timeout;
+    ``1`` means one retry, i.e. two attempts in the worst case - which
+    doubles the time the loop is blocked).  The per-host circuit breaker makes
+    the following evaluations fail immediately.  ``intel.proxy`` decides the
+    route; it is separate from the model route on purpose: a news site blocked
+    on the direct route may still be reachable through a proxy, while the
+    model gateway usually must not go through one.  A feed that answers with
+    HTTP 429 is put on a cool-down instead of being retried, so a rate-limited
+    site is left alone.
     """
     network = settings.network
     raw = settings.intel.proxy if settings.intel.proxy else network.proxy

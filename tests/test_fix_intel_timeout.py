@@ -36,7 +36,9 @@ from grokbot.intel.news import NewsAggregator, NewsItem
 def test_the_defaults_are_the_improved_values():
     config = IntelConfig()
     assert config.request_timeout_s == 15.0
-    assert config.max_retries == 1
+    # No retry by default: the fetch runs inside the trading loop, so a retry
+    # would double the time the loop is blocked (15 s -> about 31 s).
+    assert config.max_retries == 0
     assert config.fetch_workers == 4
 
 
@@ -58,7 +60,7 @@ def test_the_shipped_configuration_uses_the_improved_values():
     config_path = Path(__file__).resolve().parents[1] / "config" / "config.yaml"
     raw = yaml.safe_load(config_path.read_text(encoding="utf-8"))
     assert raw["intel"]["request_timeout_s"] == 15.0
-    assert raw["intel"]["max_retries"] == 1
+    assert raw["intel"]["max_retries"] == 0
     assert raw["intel"]["fetch_workers"] == 4
 
 
@@ -232,7 +234,22 @@ def _session(script, **kwargs):
     return ResilientSession(session=FakeSession(script), sleep=lambda _s: None, **kwargs)
 
 
-def test_a_timeout_is_retried_once_by_default():
+def test_a_stalled_feed_costs_one_timeout_with_the_shipped_settings():
+    """A stalled feed must cost exactly one timeout - the loop cannot wait longer."""
+    settings = Settings()
+    session = _session(
+        [requests.exceptions.Timeout("read timed out") for _ in range(4)],
+        max_retries=settings.intel.max_retries,
+    )
+
+    with pytest.raises(TransportError):
+        session.get("https://example.test/rss")
+
+    # One attempt only: no retry, so the trading loop waits for one timeout.
+    assert len(session.session.calls) == 1
+
+
+def test_a_timeout_is_retried_when_retries_are_enabled():
     session = _session(
         [requests.exceptions.Timeout("read timed out"), FakeResponse(200, "{}")],
         max_retries=1,
@@ -267,7 +284,7 @@ def test_a_rate_limited_feed_is_not_retried():
     assert len(session.session.calls) == 1
 
 
-def test_the_news_session_retries_a_stalled_feed():
+def test_the_news_session_uses_the_configured_retry_budget():
     """The news session inherits the configured retry count."""
     settings = Settings()
     settings.intel.max_retries = 1
@@ -275,6 +292,14 @@ def test_the_news_session_retries_a_stalled_feed():
     session = build_news_session(settings)
 
     assert session.max_retries == 1
+
+
+def test_the_news_session_does_not_retry_by_default():
+    settings = Settings()
+
+    session = build_news_session(settings)
+
+    assert session.max_retries == 0
 
 
 # --------------------------------------------------------------------------
