@@ -734,3 +734,112 @@ $env:PYTHONPATH="$w\src"
 
 顺带一条历史证据：旧进程 12:11:30 的 `proposal for ETHUSDT rejected: model action ADJUST_SL_TP`
 正是 F9「静默丢弃」的症状；新代码下这条提议会走真正的筛查（收紧-only + `null`=不变）。
+
+---
+
+# F10（中）：keep-alive 连接池在长空闲后复用已被关闭的连接，四源整轮超时（2026-12-13，15:20–16:42）
+
+第四轮把「超时」和「重试」处理对了，但**没有解决为什么四源会同时超时**。这一轮的用户提问是
+「这些 `HTTP timeout (attempt 1/1)` 到底怎么回事」。
+
+## 触发场景
+
+用户于 2026-12-13 15:17:13 起跑 `grokbot paper --duration 7200`。日志里反复出现：
+
+```
+15:22:31 WARNING grokbot.http  HTTP timeout (attempt 1/1) GET https://cointelegraph.com/rss
+15:22:31 WARNING grokbot.http  HTTP timeout (attempt 1/1) GET https://decrypt.co/feed
+15:22:31 WARNING grokbot.http  HTTP timeout (attempt 1/1) GET https://www.coindesk.com/arc/outboundfeeds/rss/
+15:22:31 WARNING grokbot.http  HTTP timeout (attempt 1/1) GET https://theblock.co/rss.xml
+15:22:31 WARNING grokbot.intel  feed fetch failed for source=...: Read timed out. (read timeout=15.0)
+```
+
+四源**同一毫秒**失败 → 不是某个源变慢，而是**整条链路这一轮都读不到响应**。
+全灭轮次在 13:56–16:42 之间稳定复现 20 余轮，约每 5–10 分钟一轮。
+
+## 根因
+
+`intel.refresh_interval_s` 默认 **300 秒**，即两次新闻刷新之间连接**整整空闲 300 秒**。
+`requests` 的连接池在这段时间里把 socket 交给上游，上游把它关了；池里仍留着这条已死的连接，
+下一轮刷新直接把它取出来用——**失败要等到读超时才暴露**，于是每个源各付 15 秒读超时。
+
+受控对照实验（同一进程、同一代理、同一时刻，**日志单流输出**避免 stdout/stderr 交错误读）：
+
+```
+### 300 s 空闲后
+>>> [POOLED] took 15.5s items=0      ← 15 s 读超时
+>>> [CLOSE ] took 0.9s items=7
+### 600 s 空闲后（反转顺序，排除顺序效应）
+>>> [CLOSE ] took 1.3s items=7
+>>> [POOLED] took 15.8s items=5
+```
+
+`Connection: close` 的**落地形态**（session 级 header，不是 per-request wrapper）单独验证：
+
+```
+--- gap 300 s ---
+>>> pooled gap=300 FAILED after 15.7s: Read timed out. (read timeout=15.0)
+>>> close  gap=300 status=200 took 0.5s
+```
+
+补充证据：逐级空闲 0/60/120/180/240 秒全部 200 且 0.2–0.6 秒——**空闲本身无害**，
+只有跨过 ~300 秒复用旧连接时才炸。
+
+已排除的方向：本地 DNS 污染（本地解析出真实 Cloudflare/AWS IP）、代理被行情流量打满
+（grokbot 对 1080 的连接数为 0）、CDN 缓存（`cf-cache-status: HIT`）、单请求快速连打
+（12 次全 0.2 秒）、调高并发/重试/超时。
+
+> **一处旧结论作废**：此前基于 `.probe_faithful.py` 认定「`Connection: close` 对照组也失败」是
+> **误读**——该脚本 stdout 与 stderr 交错，四源超时行实际属于变体 A 而非 B。单流重做后结论翻转。
+
+## 落地的修复
+
+| 变更 | 内容 | 回归用例 |
+| --- | --- | --- |
+| `ResilientSession` 新增 `close_connection` 开关 | 默认 **False**（共享会话继续用连接池）；置 True 时给 session 加 `Connection: close` 头 | `tests/test_http.py::test_the_connection_is_kept_by_default`、`::test_a_session_can_ask_the_peer_to_close_the_connection` |
+| 新闻会话启用该开关 | `build_news_session()` 传 `close_connection=True`。**只作用于新闻会话**——共享会话（Binance、模型网关）继续复用连接 | `tests/test_fix_intel_feeds.py::test_the_news_session_closes_the_connection_after_every_request`、`::test_the_shared_session_keeps_its_pooled_connections` |
+
+代价：每轮四源各付一次握手（实测 0.4–0.9 秒），相对 300 秒的刷新间隔可忽略。
+
+> **范围说明**：`intel.max_retries=0` 未动；「按源失败退避/跳过」仍未做；
+> CoinDesk 的 429 是**独立的限流问题**，与本次读超时分开处理，429 的冷却语义不变。
+
+## 应用级实测（修复后）
+
+同一个 `build_news_session()` 装配的真实抓取（走 `socks5h://` 代理、真四个源）：
+
+```
+news  Connection header = close
+shared Connection header = keep-alive
+round1 warm   took 1.09s items=7
+sleeping 320s to cross the refresh interval ...
+round2 idle320 took 0.89s items=7
+```
+
+**320 秒空闲后仍是 0.89 秒、7 条、零超时**——同一场景在修复前必炸。
+
+## 影响面（需要说清的两点）
+
+1. **空新闻 ≠ 抓取失败**。审计表 125 行里 ETHUSDT **41 行全部**为空，这是**长期现象**，
+   与本次故障无关：实时抓取 7 条全是 BTC 主题（Bitcoin ETFs、Babylon、矿工…），
+   按 symbol 过滤后 ETH 相关为 0。ETH 空是**相关度**问题，不是超时问题。
+2. **BTC 的止损与新闻无因果**。16:22:51 的 `stop loss hit at 48392.065 (level 48420.0)`
+   是价格穿过已设保护位触发的保护性平仓，与 16:22:47 的新闻超时只是时间相邻。
+
+另：新闻抓取失败**不计入 `degraded`**（`app.py` 只在 LLM/决策路径系统错误时置位），
+所以心跳 `degraded 0` 与新闻全灭并存**符合代码**。交易与持仓不受影响，
+受损的是决策时的新闻维度。
+
+## 第五轮实测（2026-12-13，CPython 3.11.15）
+
+- `pytest -q`：全绿，**528 passed / 0 failed**（上一轮为 524，新增 4 条：
+  `test_fix_intel_feeds.py` 2 条 + `test_http.py` 2 条）。
+- `scripts/verify.py`：退出码 0，`tests: 528 passed, 0 failed, 0 errors, 0 skipped`。
+- 应用级实测：见上「应用级实测（修复后）」——320 秒空闲后 0.89 秒、7 条、零超时。
+- 文档同步：`docs/OPERATIONS.md` §7.6 把「新闻源读取超时」拆成两种成因
+  （A 长空闲后的失效连接 / B 出口链路整体卡住），并给出用「超时轮次与上一轮的时间差」
+  区分的方法；`docs/CONFIGURATION.md` §11 补充新闻会话 `Connection: close` 的说明与
+  「只作用于新闻会话」的边界。
+
+> **提交状态**：F10 的改动**尚未提交**。此前两轮（`861e505`、`953cdbf`）仍**未推送**
+> （`origin/main` 还停在 `ededd5b`）。

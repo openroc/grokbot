@@ -1,6 +1,6 @@
 # grokbot verification report
 
-- Generated: `2026-12-13T05:44:31+00:00`
+- Generated: `2026-12-13T08:57:49+00:00`
 - Python: `3.11.15`
 - Platform: `Windows 10 (AMD64)`
 - Command: `python scripts/verify.py`
@@ -10,12 +10,12 @@
 | metric | value |
 | --- | --- |
 | exit code | 0 |
-| tests collected | 524 |
-| passed | 524 |
+| tests collected | 528 |
+| passed | 528 |
 | failed | 0 |
 | errors | 0 |
 | skipped | 0 |
-| duration | 9.016 s |
+| duration | 19.961 s |
 
 ### Test files
 
@@ -33,7 +33,7 @@
 | `tests/test_fix_adjust_sl_tp.py` | 25/25 passed | |
 | `tests/test_fix_confidence_percent.py` | 12/12 passed | |
 | `tests/test_fix_context_sizing.py` | 14/14 passed | |
-| `tests/test_fix_intel_feeds.py` | 37/37 passed | |
+| `tests/test_fix_intel_feeds.py` | 39/39 passed | |
 | `tests/test_fix_intel_timeout.py` | 18/18 passed | |
 | `tests/test_fix_intel_triggers.py` | 11/11 passed | |
 | `tests/test_fix_killswitch.py` | 7/7 passed | |
@@ -44,7 +44,7 @@
 | `tests/test_fix_position_percent.py` | 15/15 passed | |
 | `tests/test_fix_reducing_orders.py` | 5/5 passed | |
 | `tests/test_guards.py` | 12/12 passed | |
-| `tests/test_http.py` | 9/9 passed | |
+| `tests/test_http.py` | 11/11 passed | |
 | `tests/test_intel.py` | 18/18 passed | |
 | `tests/test_killswitch.py` | 6/6 passed | |
 | `tests/test_llm_grok.py` | 12/12 passed | |

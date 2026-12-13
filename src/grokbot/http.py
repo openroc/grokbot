@@ -201,6 +201,7 @@ class ResilientSession:
         proxy: str | None = None,
         user_agent: str = "grokbot/1.0",
         default_accept: str = "application/json",
+        close_connection: bool = False,
         session: requests.Session | None = None,
         sleep=time.sleep,
     ) -> None:
@@ -226,6 +227,13 @@ class ResilientSession:
         self._sleep = sleep
         self.session = session or requests.Session()
         self.session.headers.update({"User-Agent": user_agent, "Accept": default_accept})
+        if close_connection:
+            # A pooled keep-alive connection that the peer closed while it was
+            # idle is handed back to the next request, and the failure only
+            # shows up as a read timeout.  Sessions that idle for a long time
+            # between two requests ask the peer to close the connection
+            # instead of reusing a possibly dead one.
+            self.session.headers.update({"Connection": "close"})
         if proxy:
             self.session.proxies.update({"http": proxy, "https": proxy})
         self.stats = {"requests": 0, "retries": 0, "failures": 0}

@@ -118,3 +118,15 @@ def test_rate_limiter_enforces_minimum_interval():
 def test_proxy_is_applied():
     session = ResilientSession(proxy="http://127.0.0.1:7890", session=FakeSession([]))
     assert session.session.proxies["https"] == "http://127.0.0.1:7890"
+
+
+def test_the_connection_is_kept_by_default():
+    """The pooled connection is the default: only long-idle sessions opt out."""
+    session = ResilientSession(session=FakeSession([]))
+    assert session.session.headers.get("Connection") != "close"
+
+
+def test_a_session_can_ask_the_peer_to_close_the_connection():
+    """A session that idles between two requests must not reuse a dead socket."""
+    session = ResilientSession(session=FakeSession([]), close_connection=True)
+    assert session.session.headers["Connection"] == "close"

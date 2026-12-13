@@ -194,6 +194,18 @@ def build_news_session(settings: Settings) -> ResilientSession:
         proxy=resolve_proxy(raw),
         user_agent=network.user_agent,
         default_accept=NEWS_ACCEPT,
+        # The digest is refreshed every ``intel.refresh_interval_s`` (300 s by
+        # default), so the connection idles for a full interval between two
+        # rounds.  A pooled keep-alive connection that the upstream closed in
+        # the meantime is only noticed when the read runs into the timeout,
+        # which cost 15 s per feed and emptied the news context of every
+        # decision in the following interval (measured on 2026-12-13: every
+        # source timed out in one round out of two).  Closing the connection
+        # after every request makes the stale connection impossible: the
+        # handshake costs about 0.5 s per round, which is negligible next to
+        # the 300 s refresh interval.  The news session only - the shared
+        # session (Binance, model gateway) keeps its pooled connections.
+        close_connection=True,
     )
 
 

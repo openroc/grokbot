@@ -154,6 +154,39 @@ def test_the_shared_session_still_asks_for_json(settings):
         session.close()
 
 
+# -- the idle keep-alive connection -----------------------------------------
+#
+# A paper run on 2026-12-13 showed that every RSS source timed out (15 s read
+# timeout) in one round out of two.  The cause was the keep-alive connection
+# pool: the digest is refreshed every ``intel.refresh_interval_s`` (300 s), so
+# the connection idles for a full interval, the upstream closes it in the
+# meantime, and the pooled session hands the dead connection back to the next
+# request.  The read then only fails when it runs into the timeout.  A session
+# that closes the connection after every request does not have a stale
+# connection to reuse.
+
+
+def test_the_news_session_closes_the_connection_after_every_request(settings):
+    """The news session must not reuse a connection that idled for a full round."""
+    settings.network.proxy = ""
+    session = app_module.build_news_session(settings)
+    try:
+        assert session.session.headers["Connection"] == "close"
+    finally:
+        session.close()
+
+
+def test_the_shared_session_keeps_its_pooled_connections(settings):
+    """The header is news-only: Binance and the model gateway keep their pool."""
+    from grokbot.http import build_session
+
+    session = build_session(settings)
+    try:
+        assert session.session.headers.get("Connection") != "close"
+    finally:
+        session.close()
+
+
 def test_news_route_prefers_the_intel_proxy(settings):
     settings.network.proxy = PROXY
     settings.intel.proxy = OTHER_PROXY
