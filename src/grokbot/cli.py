@@ -11,6 +11,7 @@ Commands
 ``replay``        replay *recorded model decisions* through the risk chain
 ``paper``         paper-trade against live market data
 ``live``          live trade (requires credentials and an explicit confirmation)
+``web``           serve the local web dashboard (read-only) from the audit database
 ``alerts-test``   send a test alert through the configured channels
 ``kill-switch``   engage / release / show the kill switch
 """
@@ -361,11 +362,71 @@ def cmd_replay(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_web(args: argparse.Namespace) -> int:
+    """Serve the local web dashboard from the audit database.
+
+    The bot does not have to run: the dashboard reads the recorded decisions,
+    conversations and fills.  The positions it shows are *derived* from the
+    order log and are labelled as such on the page.
+    """
+    import time
+
+    from .audit import AuditStore
+    from .clients.binance import BinanceClient
+    from .web.server import WebDashboard
+    from .web.state import AuditDashboardState, CandleProvider
+
+    settings = _settings(args)
+    web = settings.web
+    if args.host:
+        web.host = args.host
+    if args.port:
+        web.port = int(args.port)
+
+    audit = AuditStore(settings.monitoring.audit_db_path, read_only=True)
+    client = BinanceClient(settings.network.exchange_host, _session(settings))
+    state = AuditDashboardState(
+        audit,
+        CandleProvider(client, ttl_s=web.cache_ttl_s),
+        symbols=list(settings.symbols),
+        mode="audit",
+    )
+    dashboard = WebDashboard(
+        state,
+        host=web.host,
+        port=web.port,
+        refresh_interval_s=web.refresh_interval_s,
+        candle_interval=web.candle_interval or settings.market_data.kline_interval,
+        candle_limit=web.candle_limit,
+        max_decisions=web.max_decisions,
+    )
+    try:
+        dashboard.start()
+    except GrokBotError:
+        audit.close()
+        client.session.close()
+        raise
+    print(f"grokbot dashboard: {dashboard.url}  (Ctrl+C to stop)")
+    deadline = time.time() + args.duration if args.duration else None
+    try:
+        while deadline is None or time.time() < deadline:
+            time.sleep(0.5)
+    except KeyboardInterrupt:
+        print("\nstopping the dashboard", file=sys.stderr)
+    finally:
+        dashboard.stop()
+        client.session.close()
+        audit.close()
+    return 0
+
+
 def cmd_paper(args: argparse.Namespace) -> int:
     from .app import build_app
 
     settings = _settings(args)
     settings.mode = "paper"
+    if args.web:
+        settings.web.enabled = True
     app = build_app(settings)
     status = app.run(duration_s=args.duration, max_iterations=args.iterations)
     _print_json(status.__dict__)
@@ -377,6 +438,8 @@ def cmd_live(args: argparse.Namespace) -> int:
 
     settings = _settings(args)
     settings.mode = "live"
+    if args.web:
+        settings.web.enabled = True
     if not args.yes:
         print(
             "Live trading moves real money. Re-run with --yes to confirm, after a successful "
@@ -519,13 +582,21 @@ def build_parser() -> argparse.ArgumentParser:
     p_paper = sub.add_parser("paper", help="paper trade against live market data")
     p_paper.add_argument("--duration", type=float, default=300.0)
     p_paper.add_argument("--iterations", type=int)
+    p_paper.add_argument("--web", action="store_true", help="serve the local web dashboard")
     p_paper.set_defaults(func=cmd_paper)
 
     p_live = sub.add_parser("live", help="live trade (real money)")
     p_live.add_argument("--duration", type=float, default=3600.0)
     p_live.add_argument("--iterations", type=int)
     p_live.add_argument("--yes", action="store_true", help="confirm live trading")
+    p_live.add_argument("--web", action="store_true", help="serve the local web dashboard")
     p_live.set_defaults(func=cmd_live)
+
+    p_web = sub.add_parser("web", help="serve the local web dashboard from the audit database")
+    p_web.add_argument("--host", help="interface to bind (default: 127.0.0.1)")
+    p_web.add_argument("--port", type=int, help="TCP port (default: 8787)")
+    p_web.add_argument("--duration", type=float, default=0.0, help="stop after N seconds (0 = run until Ctrl+C)")
+    p_web.set_defaults(func=cmd_web)
 
     p_alerts = sub.add_parser("alerts-test", help="send a test alert")
     p_alerts.add_argument("--kind", default="decision")

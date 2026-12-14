@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import pytest
 
-from grokbot.config import RiskConfig, Settings
+from grokbot.config import RiskConfig, Settings, WebConfig
 from grokbot.errors import ConfigError
 
 
@@ -88,3 +88,42 @@ def test_staleness_must_exceed_poll_interval(tmp_path):
     )
     with pytest.raises(ConfigError):
         Settings.load(path)
+
+
+def test_the_web_defaults_to_a_local_dashboard():
+    config = WebConfig()
+    assert config.enabled is False
+    assert config.host == "127.0.0.1"
+    assert config.port == 8787
+
+
+def test_the_web_section_is_read_from_the_yaml(tmp_path):
+    path = write_config(
+        tmp_path,
+        "web:\n  enabled: true\n  host: \"0.0.0.0\"\n  port: 9000\n  refresh_interval_s: 5.0\n",
+    )
+    settings = Settings.load(path)
+    assert settings.web.enabled is True
+    assert settings.web.host == "0.0.0.0"
+    assert settings.web.port == 9000
+    assert settings.web.refresh_interval_s == 5.0
+
+
+def test_an_invalid_web_port_is_rejected():
+    with pytest.raises(ConfigError):
+        WebConfig(port=0).validate()
+
+
+def test_a_non_positive_refresh_interval_is_rejected():
+    with pytest.raises(ConfigError):
+        WebConfig(refresh_interval_s=0).validate()
+
+
+def test_the_web_environment_overrides(monkeypatch, tmp_path):
+    path = write_config(tmp_path, "mode: paper\n")
+    monkeypatch.setenv("GROKBOT_WEB_ENABLED", "1")
+    monkeypatch.setenv("GROKBOT_WEB_HOST", "127.0.0.1")
+    monkeypatch.setenv("GROKBOT_WEB_PORT", "9911")
+    settings = Settings.load(path)
+    assert settings.web.enabled is True
+    assert settings.web.port == 9911

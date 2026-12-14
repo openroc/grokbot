@@ -63,6 +63,33 @@ Full instructions: [`docs/INSTALLATION.md`](docs/INSTALLATION.md).
 
 ---
 
+## Local web dashboard
+
+grokbot ships a small **read-only** web page that shows what the bot is doing
+right now:
+
+* the candlestick chart of the symbols it holds (live market data),
+* the buy and sell points (only orders that really filled),
+* the conversation with the model (the actual prompt and the actual reply),
+* the token usage of the model, summed over every decision of the shown scope
+  (abbreviated as `K` / `M` / `B`; the exact numbers are in the tool tip).
+
+It is dependency-free: a `http.server` on the standard library and a single
+HTML file with a hand-drawn chart.
+
+```bash
+grokbot paper --web     # run the bot and serve the dashboard next to it
+grokbot web             # serve the dashboard from the audit database (the bot may be stopped)
+```
+
+The page is served on <http://127.0.0.1:8787/> by default. When it runs next
+to the bot, the positions it shows are the **live** ones; the standalone
+command reconstructs them from the order log and labels them as such.
+
+See [`docs/WEB_DASHBOARD.md`](docs/WEB_DASHBOARD.md).
+
+---
+
 ## Network access, proxies and the model endpoint
 
 **Proxies.** Every exchange request (market data *and* order placement) goes
@@ -118,7 +145,7 @@ src/grokbot/
 ├── triggers.py         # trigger gate: when the model is allowed to think
 ├── killswitch.py       # file-based emergency stop
 ├── alerts.py           # Feishu / Telegram / Slack notifications
-├── audit.py            # SQLite audit store (4 tables)
+├── audit.py            # SQLite audit store (5 tables: decisions, risk, orders, model messages, events)
 ├── errors.py           # exception hierarchy (GrokBotError → ApiError / RiskViolation / ...)
 ├── http.py             # ResilientSession: rate limiting, retry backoff, circuit breaker
 ├── logging_setup.py    # structured logging, context filter, JSON logs
@@ -139,6 +166,10 @@ src/grokbot/
 ├── marketdata/
 │   ├── collector.py    # polling collector (with stale-data detection)
 │   └── recorder.py     # SQLite market-data recorder, used for backtests
+├── web/
+│   ├── server.py        # local dashboard: stdlib HTTP server + JSON API
+│   ├── state.py         # dashboard data providers (live app / read-only audit view)
+│   └── static/index.html# the page: hand-drawn candlestick chart + conversation feed
 ├── strategy/
 │   ├── base.py         # Strategy protocol, Signal, Action
 │   ├── grok_strategy.py# GrokStrategy / RecordedDecisionStrategy
@@ -236,8 +267,9 @@ market poll → trigger gate → Grok proposal → deterministic screen → risk
 | `grokbot simulate --scenario S --seed N --steps N` | Reproducible synthetic simulation |
 | `grokbot backtest --db <sqlite>` | Replay recorded market data |
 | `grokbot replay [--decisions f.json] [--db f.sqlite]` | Replay **recorded model decisions**, consuming no tokens |
-| `grokbot paper --duration 300` | Paper trading against live market data |
-| `grokbot live --yes --duration 3600` | Live trading (real money) |
+| `grokbot paper --duration 300 [--web]` | Paper trading against live market data (optionally with the local web dashboard) |
+| `grokbot web [--host H] [--port P] [--duration N]` | Serve the local web dashboard (read-only) from the audit database |
+| `grokbot live --yes --duration 3600 [--web]` | Live trading (real money) |
 | `grokbot alerts-test [--severity warning]` | Send a test alert |
 | `grokbot kill-switch {status\|engage\|release\|toggle}` | Inspect / engage / release the emergency stop |
 | `grokbot decisions [--symbol X] [--limit N]` | Show the model decisions stored in the audit store |
@@ -267,6 +299,7 @@ See [`docs/TESTING.md`](docs/TESTING.md).
 | Document | Contents |
 | --- | --- |
 | [`docs/INSTALLATION.md`](docs/INSTALLATION.md) | Installation, configuration, verification, startup |
+| [`docs/WEB_DASHBOARD.md`](docs/WEB_DASHBOARD.md) | The local web dashboard: chart, fills, model conversation |
 | [`docs/CONFIGURATION.md`](docs/CONFIGURATION.md) | Every configuration key and environment variable |
 | [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) | Components, data flow, extension points |
 | [`docs/GROK_INTEGRATION.md`](docs/GROK_INTEGRATION.md) | Model layer details: prompts, schema, tools, timeout and budget |

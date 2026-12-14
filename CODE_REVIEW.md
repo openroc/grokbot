@@ -841,5 +841,204 @@ round2 idle320 took 0.89s items=7
   区分的方法；`docs/CONFIGURATION.md` §11 补充新闻会话 `Connection: close` 的说明与
   「只作用于新闻会话」的边界。
 
-> **提交状态**：F10 的改动**尚未提交**。此前两轮（`861e505`、`953cdbf`）仍**未推送**
-> （`origin/main` 还停在 `ededd5b`）。
+> **提交状态**：F10 的改动已提交并推送：9ca7a43（`origin/main` = `9ca7a43`）。
+> 本地 Web 看板的改动**尚未提交**（见下一节）。
+
+# 本地 Web 看板（2026-12-14）
+
+新增一个**只读、纯本地**的 web 页面，用于实时查看：当前标的的 K 线、买卖点（成交标记）、
+以及与大模型的完整对话。
+
+## 目标与数据口径（先定口径，再写代码）
+
+| 展示项 | 数据来源 | 口径 |
+| --- | --- | --- |
+| K 线 | `BinanceClient.get_klines`（走配置代理） | TTL 缓存（`web.cache_ttl_s`，默认 5 秒）；抓取失败回退旧缓存并记 warning，不让页面挂掉 |
+| 买卖点 | 审计库 `orders` 表 | **只标记 `filled_qty > 0` 且 `side ∈ {BUY, SELL}` 的真实成交**；未成交（`status=NEW`）不画 |
+| 持仓 | 运行中的进程内 `TradingApp.portfolio.positions` | 模式 `app`，页头标注「持仓：实时」 |
+| 持仓（独立模式） | 由成交流水推导 | 模式 `audit`，页头标注「持仓：由成交流水推导」，不冒充实时持仓 |
+| 与模型的对话 | 新增审计表 `model_messages` | 落库的是**真实 prompt / 模型回复 / tool 消息**；`input_summary` 只是摘要、`raw_response` 只是解析后的结构化提案，不单独冒充「对话」 |
+| 净值 / 可用 | 进程内组合 | 独立模式没有该数据源，显示 `–` 而不是编造 |
+
+买卖点与 K 线的时间对齐：K 线用毫秒时间戳 `open_time`，订单用秒级时间戳 `t`；
+落点时归到**最后一根已经开盘的 K 线**（`open_time <= t*1000` 中最大的一根），
+与撮合所在的时间桶一致。
+
+**为什么不是「区间匹配」**：按 `open_time <= t*1000 < next_open_time` 匹配时，
+落在**最新一根（仍在成型）K 线**里的成交会因为找不到 `next_open_time` 而被整条丢弃。
+改成「最后一根已开盘的 K 线」之后，成型中的那根也能承载成交，成交不会凭空消失。
+
+**窗口外的成交不画**：图表只覆盖最近若干根 K 线，几天前的成交在这张图里没有对应的 K 线。
+把它钉到最新的一根上会谎报成交时间，因此服务端按窗口过滤（`markers_in_range` / `markers_in_window`），
+前端再按自己拿到的 K 线复核一次，窗口外的成交只在图例里以「窗口外 N 个未画」出现。
+
+**窗口由页面下发**：`/api/markers` 接受 `window_start` / `window_end`（毫秒）。
+页面在拿到 `/api/candles` 后，用**这批 K 线**的首尾时间作为窗口去请求成交点，
+服务端缺参数时才退回自己的 `interval` + `candle_limit`。
+原因：15 分钟 K 线窗口会随新 K 线成型而滑动，页面与服务端各取各的窗口会让计数对不上
+（实测出现过图例说 3 个成交、图上只有 1 个点）。由页面下发窗口，图与点必然同源。
+非法窗口（缺一个、不是非负整数、`start > end`）一律 400，不静默回退。
+
+## 改动清单
+
+| 文件 | 改动 |
+| --- | --- |
+| `src/grokbot/web/server.py`（新增） | 纯标准库 `ThreadingHTTPServer`；路由 `/`、`/api/status`、`/api/candles`、`/api/markers`、`/api/conversations`、`/api/events`、`/api/config`；POST → 405，未知路由 → 404，非法参数 → 400，未预期异常 → 500；`/api/markers` 按**页面下发的 `window_start`/`window_end`** 过滤（缺参数才用自己的 candle 窗口），返回 `markers`/`total`/`outside` |
+| `src/grokbot/web/state.py`（新增） | `DashboardState` 协议、`CandleProvider`（TTL 缓存 + 取数锁 single-flight）、`markers_from_orders`、`markers_in_range`、`markers_in_window`、`positions_from_orders`、`conversations_from_audit`、`AppDashboardState`（live）、`AuditDashboardState`（derived） |
+| `src/grokbot/web/static/index.html`（新增） | 单文件深色页：Canvas 手绘 K 线 + 成交量 + 十字光标 tooltip + 买卖三角标记 + 最后价虚线；右侧「与模型的对话」卡片流（system/user/assistant/tool、决策字段、风控裁决、关联订单）；页头徽标（模式 / 数据来源 / 持仓来源 / 连接状态） |
+| `src/grokbot/audit.py` | 新增 `model_messages` 表；`orders` 表新增 `decision_id` 列（`_migrate()` 里 `ALTER TABLE` 补列，老库向后兼容）；`AuditStore(path, read_only=True)` 只读打开（文件不存在时回退到带 schema 的内存库，不创建文件）；新增 `log_model_messages` / `model_messages` / `decision_ids` / `risk_for`，`orders()` 支持按 symbol 过滤 |
+| `src/grokbot/llm/grok.py` | `ChatResult` 记录所发消息；`DecisionResult` 增加 `prompt_messages` / `conversation` / `assistant_content`；`decide()` 在成功与三处降级分支都回填 |
+| `src/grokbot/decision.py` | `DecisionOutcome` 透传上述三个字段 |
+| `src/grokbot/app.py` | `_audit_decision()` 落库真实对话；`_audit_execution()` 给订单带上 `decision_id`；新增 `start_web()` / `stop_web()` / `web_url`；`run()` 在主循环前起看板（起不来只 warning，不影响机器人）；`shutdown()` **第一件事**就是停看板线程——**先于 `audit.close()`** |
+| `src/grokbot/config.py` | 新增 `WebConfig`（`enabled/host/port/refresh_interval_s/candle_interval/candle_limit/max_decisions/cache_ttl_s`）与校验；环境变量 `GROKBOT_WEB_ENABLED/HOST/PORT` |
+| `src/grokbot/cli.py` | 新增 `grokbot web` 子命令（读审计库、只读）；`paper` / `live` 新增 `--web` |
+
+**为什么用标准库而不是 FastAPI/Flask**：看板是单机排障工具，不值得为它引入 Web 框架依赖；
+Canvas 手绘而不是引第三方图表库同理——`requirements` 不变，部署面不变。
+
+## 安全边界
+
+- 默认只绑定 `127.0.0.1`；配置成非回环地址时打印 warning。
+- 接口只读：除 `GET` 外一律 405，没有下单、改单、撤单入口。
+- 页面内容包含**模型 prompt / 回复全文与成交价量**，不适合暴露到公网；这是本地工具，不是服务。
+
+## 生命周期
+
+`shutdown()` 的顺序被固定为：**撤单 → 停看板线程 → 关审计库 → 关 HTTP 会话**。
+看板线程在审计库关闭后仍在读库会让只读连接报错，所以停看板必须排在 `audit.close()` 之前
+（这一条有回归用例守着）。
+
+## 错误契约
+
+`limit` / `interval` / `symbol` 非法时**一律 400，不静默回退到默认值**——静默回退会让「我请求了
+200 根」和「页面只画了 50 根」无法区分。`limit` 缺省才回退默认值。
+
+## 本轮实测（2026-12-14，CPython 3.11.15）
+
+- `scripts/verify.py`：退出码 0，`tests: 582 passed, 0 failed, 0 errors, 0 skipped`（基线 528 → 567 → 579 → 582）。
+- 应用级实跑 `grokbot paper --web`：页面 200，`/api/status` 返回
+  `mode=paper, source=app, positions_source=live`；`/api/conversations` 返回**真实对话**
+  （system 1533 字符 / user 5844 / assistant 含 `<think>` / 4 条 tool 及其结果）。
+- 浏览器实测（内置浏览器）：页头徽标、指标、标签页、对话卡片齐全；控制台 **0 条 warn/error**；
+  网络面板显示 5 个接口**每 3 秒轮询一次、全部 200**，无失败请求。
+- 买卖点受控验证：临时审计库播种「一笔已成交 BUY + 一笔已成交 SELL + 一笔未成交 BUY」，
+  `grokbot web` 指向该库后：
+  - `/api/markers` 只返回 **2 个点**（未成交订单被过滤掉）；
+  - 画布像素级检查：买点三角中心像素 `#26a69a`（窗口内 25 px 同色 + 深色描边），
+    卖点三角中心像素 `#ef5350`（窗口内 47 px 同色 + 深色描边），两点分别落在第 179 / 191 根 K 线上
+    ——**买、卖两个方向都真的画出来了，且与 K 线时间对齐**。
+  - 审计模式下页头正确显示「持仓：由成交流水推导」「审计库只读视图」，持仓数 1（买入 0.002 − 卖出 0.001）。
+- 窗口口径复验（真实 Binance 15m K 线，200 根，窗口 `1797030900000..1797210899999`）：
+  `/api/markers?symbol=BTCUSDT&window_start=…&window_end=…` → `total=3`、`outside=2`、
+  窗口内 1 个买点（`t=1797209130`，落在 `1797209100000..1797209999999` 这根 K 线里）。
+- 绘制路径级像素复验（记录 `CanvasRenderingContext2D.fill` 的路径顶点，替代肉眼数像素）：
+  7 秒内 3 次重绘，每次**恰好 1 个**三角路径，顶点 `x=669.9975`
+  —— 与 `xOf(198)`（200 根里成交时已开盘的最后一根）逐像素吻合，`y=282.95..291.95`（买点在 K 线下沿下方 10 px）。
+  窗口外的 2 个成交**没有出现在任何绘制路径里**（不画、不错钉到最新 K 线）。
+  图例「成交点 1（买 1 / 卖 0）」「窗口外 2 个未画」与接口计数一致。
+- 旧版审计库只读打开：手写不含 `model_messages` / `decision_id` 的旧 schema 库，
+  `AuditStore(read_only=True)` 打开后 `orders()` / `model_messages()` / `counts()` 均不抛错，
+  看板三个端点全部 200。
+- **买卖两个方向**（临时审计库播种「窗口内已成交 BUY + 窗口内已成交 SELL」）：
+  图例「成交点 2（买 1 / 卖 1）」；绘制路径级复验同时抓到买点三角 `#26a69a`
+  （`y=517.3..526.3`，K 线下沿下方）与卖点三角 `#ef5350`（`y=394.9..403.9`，K 线上沿上方），
+  两点横坐标同为 `722.6` = `xOf(198)`（成交当时已开盘的那根 K 线），
+  最新一根（成型中）是 199 —— 买卖两个方向都画出来了，且没有落到未来。
+- **运行中机器的持仓口径**（真实 `build_app` + 放进 `portfolio` 的持仓）：
+  `/api/status` → `source=app`、`positions_source=live`、`symbol=BTCUSDT`、`derived=false`。
+  本轮纸面实跑模型给的是 HOLD、持仓为 0，所以这条是用真实应用实例注入持仓后验证的，
+  不是靠一次真实成交凑出来的。
+- **隐藏垂直滚动条**（对话列 `.feed` + 卡片内消息体 `.msg pre`）：浏览器插桩实测
+  两类元素的 `scrollbarWidth` 计算值均为 `none`，`offsetWidth === clientWidth`
+  （滚动条不再占位，实测 gutter = 0 px）；`overflow-y` 仍为 `auto`，
+  且 `scrollHeight > clientHeight`（对话列 18896 / 632 px，消息体 466 / 260、5969 / 260 px），
+  滚动能力保留、只是不显示竖条。24 张对话卡片、63 个 `pre`、10 个接口请求全部 200，页面无 pageError。
+  实现：`scrollbar-width: none` + `-ms-overflow-style: none` 配 `::-webkit-scrollbar { width: 0 }`，
+  Chromium/Edge 下只隐藏垂直条（不设 `height`，水平条仍在）；
+  Firefox 的 `scrollbar-width: none` 会同时隐藏两个方向。
+  页面里带 `overflow` 的只有 `.feed`（`overflow-y: auto`）与 `.msg pre`（`overflow: auto`），
+  两者都在上面的规则覆盖范围内。
+- **决策卡片默认折叠**（只显示标题行，点标题行展开）：
+  - 首屏实测 24 张卡片、`open` 数 0、`.card-body` 计算样式 `display: none`，
+    卡片高度 36 px（标题行 34 px）——折叠态确实只有标题行；
+    标题行文案为 `▶ 09:26:34 BTCUSDT SELL 置信 0.55 MiniMax-M2.7 · 3.45s · 13648+613 tok · 7 条消息`。
+  - 真实鼠标点击标题行后：`open=true`、`.card-body` `display: block`、展开高度 1799 px、
+    8 条消息（8 个 `pre`）、`aria-expanded="true"`、箭头 `transform` 变成 90° 旋转矩阵；
+    展开内容含决策字段（动作 SELL / 仓位% 2.00 / 止损 47,900.00 / 止盈 47,150.00 / 周期 4h-12h）
+    与风控裁决（`风控拒绝：no_position_to_sell`）。再点一次收起，恢复 `display: none`。
+  - 键盘可达：标题行 `tabindex="0"`，聚焦后回车展开成功（`aria-expanded="true"`）。
+  - 轮询刷新不丢状态：展开后等 4.5 秒（跨过一次 3 秒轮询重建），卡片仍 `open=true`，
+    页面同时只有 1 张展开卡片；对话列 `scrollTop=200` 在刷新后仍是 200。
+  - 前端脚本改动做了语法校验：抽取内联 `<script>` 后 `node --check` 退出码 0。
+- **复审后再修的三处**：
+  - **焦点在轮询重建后丢失**：先用 `focusin`/`focusout` 记焦点，实测刷新后
+    `document.activeElement` 落到 `body`（被替换的旧标题行移除时焦点事件不可靠）。
+    改成**重建前捕获当前聚焦卡片的 `data-key`、重建后按 key 把焦点还给新标题行**，
+    复验：轮询后 `focusIsCardHead=true`、`focusKey` 与目标卡片的 key 一致。
+  - **卡片 key 可能撞车**：`decision_id` 为空时回退成 `symbol@timestamp`，
+    同一秒的两个决策会共用一个 key（会一起展开）。改为在回退 key 后追加**出现序号**
+    （`base#1`、`base#2`）。实测 24 张卡片 24 个 key，`unique=24`，无重复。
+  - **消息计数口径**：标题行的“N 条消息”只数**模型消息**（system/user/assistant/tool），
+    不含展开区里的「理由」「风控裁决」「成交」区块——所以标题写 7、展开后 `.msg` 是 8 个。
+    标题文案改为「N 条模型消息」，避免误读。
+  - 补了回归用例 `test_the_decision_cards_start_collapsed`（断言折叠 CSS、
+    可点击标题行、`aria-expanded`、展开状态与焦点还原的调用都在页面里）。
+- **本轮追加：对话面板的 Token 合计**：
+  - 需求：「与模型的对话」面板里增加一个统计模型使用 token 的合计值。
+  - 实现：`audit.py` 新增 `AuditStore.token_totals(symbol=None)`，
+    用 `SUM(prompt_tokens)` / `SUM(completion_tokens)` 聚合；
+    `web/state.py` 新增 `token_totals_from_audit()`，两个数据源
+    （运行中的实例 / 审计库只读视图）都实现了 `DashboardState.token_totals`；
+    `GET /api/conversations` 增加 `token_totals` 字段；
+    页面在对话面板标题栏下新增一行 `#feed-tokens` 统计条。
+  - **口径**：合计覆盖**该范围内全部决策记录**，不受面板条数（`max_decisions`）限制；
+    页面同时写出范围（`当前标的 BTCUSDT`）和说明（悬停可见「不受面板条数限制」），
+    避免与「显示 50 条记录」被误读成同一口径。
+  - 实测（真实审计库）：`/api/conversations?symbol=BTCUSDT` → `token_totals` =
+    `{"scope":"symbol","decisions":105,"prompt_tokens":1041233,"completion_tokens":68276,"total_tokens":1109509}`；
+    页面显示 `Token 合计 1,109,509 tok · 提示 1,041,233 / 生成 68,276 · 105 次决策 · 当前标的 BTCUSDT`，
+    与接口逐项一致；面板同时只渲染 50 张卡片。
+  - 切换标的：点 ETHUSDT 标签后合计变为 `571,464 tok / 71 次决策`，卡片也全部换成 ETHUSDT；
+    跨过一次 3 秒轮询后合计不变；网络面板无 failed/4xx/5xx 请求，页面无 JS 报错。
+  - 空审计库：另起一个指向空审计文件的看板，显示 `Token 合计 0 tok · 提示 0 / 生成 0 · 0 次决策`，
+    不报错、不显示 `–`。
+  - 新增回归用例 6 条（合计口径、全标的聚合、不受条数限制、空库为 0、接口字段、页面元素），
+    `tests/test_web.py` 由 42 条增至 48 条；全量 `scripts/verify.py` 退出码 0。
+- **本轮追加：Token 合计改用 K / M / B 缩写**：
+  - 需求：token 累计值数字太大（百万级），直接显示原始位数不易读，改为自动使用 K / M / B。
+  - 实现：页面内新增 `compact(value)`，与 `num()` 并列；小于 1000 的值保留完整数字（带千分位），
+    其余按 `K(1e3) / M(1e6) / B(1e9) / T(1e12)` 缩写，最多两位小数并去掉多余的 0。
+    合计条的四个数字（合计 / 提示 / 生成 / 决策次数）以及**卡片标题行里的单次 token 用量**
+    都走同一个函数，保证整页口径一致。
+  - **精度不丢**：缩写只作用于显示，悬停提示里仍是精确值
+    （`合计 1,113,892 tok = 提示 1,045,395 + 生成 68,497，106 次决策`），
+    接口 `/api/conversations` 返回的也一直是原始整数。
+  - 边界处理：四舍五入可能把数值推到下一个量级（`999999 → 1000K`），
+    此时向上取一位单位显示 `1M`，不出现 `1000K` 这种别扭写法。
+  - 换算取值（node 直接跑页面里的 `compact()`）：
+    `0 → 0`、`999 → 999`、`1000 → 1K`、`1500 → 1.5K`、`999999 → 1M`、`1045395 → 1.05M`、
+    `1113892 → 1.11M`、`1680973 → 1.68M`、`999999999 → 1B`、`2500000000 → 2.5B`、
+    `1234567890123 → 1.23T`。
+  - 实测（真实审计库，页面 DOM 读取）：BTCUSDT 合计条为
+    `Token 合计 1.11M tok · 提示 1.05M / 生成 68.5K · 106 次决策 · 当前标的 BTCUSDT`，
+    悬停为精确值；切到 ETHUSDT 变为 `582K tok · 提示 537K / 生成 45.07K · 72 次决策`；
+    卡片标题行示例 `MiniMax-M2.7 · 5.11s · 4.16K+221 tok · 2 条模型消息`。
+    内联脚本 `node --check` 退出码 0。
+  - 新增回归用例 2 条：
+    ① 页面包含 `compact()` 与 K/M/B 单位、四个合计字段都走 `compact()`；
+    ② **真正执行页面里的 `compact()`**（从页面 HTML 里抽出函数体，用 node 跑，
+    node 缺失时跳过），断言 `0→0`、`999→999`、`1000→1K`、`1500→1.5K`、`999999→1M`、
+    `1M→1M`、`1.05M`、`1.68M`、`1B`、`2.5B`，避免单位换算在后续改动里悄悄跑偏。
+    `tests/test_web.py` 由 48 条增至 50 条；全量 `scripts/verify.py` 退出码 0（591 passed）。
+- 临时审计库与临时配置在验证后已删除，仓库无残留。
+
+## 本轮修正与遗留
+
+- 修正：页头指标「成交」改名「**订单**」。该指标统计的是**提交/落库的订单数**，
+  含未成交订单；叫「成交」会与图例里的「成交点 N（买 x / 卖 y）」口径打架。
+- 遗留（已知、不改）：HOLD 决策不进入执行链路，审计库里**没有**它的风控裁决行，
+  所以对话卡片显示「未进入风控链路（该决策没有产生可执行订单）」——
+  这是既有语义（只有进入执行链路才写风控裁决），页面用兜底文案说明，而不是伪造一条裁决。
+- 遗留：独立模式没有组合数据源，净值/可用显示 `–`；独立模式也不显示保护性止损止盈
+  （那属于运行中进程的 `_protective` 状态）。
+- 未做（不在本轮范围）：看板不提供任何写操作，也不做历史回放；K 线只画单一周期。

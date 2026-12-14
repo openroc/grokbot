@@ -98,6 +98,7 @@ def test_counts_reflect_inserted_rows(tmp_path):
         "decisions": 0,
         "risk_evaluations": 0,
         "orders": 0,
+        "model_messages": 0,
         "system_events": 0,
     }
     store.log_decision(
@@ -110,6 +111,7 @@ def test_counts_reflect_inserted_rows(tmp_path):
     assert store.counts()["decisions"] == 2
     assert store.counts()["orders"] == 1
     assert store.counts()["risk_evaluations"] == 0
+    assert store.counts()["model_messages"] == 0
     assert store.counts()["system_events"] == 0
     store.close()
 
@@ -153,4 +155,66 @@ def test_rows_are_plain_dicts(tmp_path):
     store.log_order(OrderRecord(client_order_id="c1", symbol="BTCUSDT"))
     row = store.orders()[0]
     assert type(row) is dict
+    store.close()
+
+
+def test_the_model_messages_round_trip(tmp_path):
+    store = AuditStore(str(tmp_path / "audit.sqlite"))
+    store.log_model_messages(
+        "d1",
+        [
+            {"role": "system", "content": "be a trader"},
+            {"role": "user", "content": "the price is 100"},
+            {"role": "assistant", "content": "{\"action\": \"BUY\"}"},
+        ],
+        timestamp=10.0,
+    )
+    messages = store.model_messages("d1")
+    assert [message["role"] for message in messages] == ["system", "user", "assistant"]
+    assert messages[1]["content"] == "the price is 100"
+    assert store.model_messages("") == []
+    store.close()
+
+
+def test_the_orders_can_be_filtered_by_symbol(tmp_path):
+    store = AuditStore(str(tmp_path / "audit.sqlite"))
+    store.log_order(OrderRecord(client_order_id="c1", symbol="BTCUSDT", side="BUY"))
+    store.log_order(OrderRecord(client_order_id="c2", symbol="ETHUSDT", side="BUY"))
+    assert len(store.orders(limit=10, symbol="BTCUSDT")) == 1
+    assert len(store.orders(limit=10)) == 2
+    store.close()
+
+
+def test_an_order_remembers_its_decision(tmp_path):
+    store = AuditStore(str(tmp_path / "audit.sqlite"))
+    store.log_order(OrderRecord(client_order_id="c1", symbol="BTCUSDT", decision_id="d1"))
+    assert store.orders(limit=1)[0]["decision_id"] == "d1"
+    store.close()
+
+
+def test_an_old_database_gains_the_decision_column(tmp_path):
+    import sqlite3
+
+    path = tmp_path / "audit.sqlite"
+    conn = sqlite3.connect(path)
+    conn.execute(
+        "CREATE TABLE orders (client_order_id TEXT PRIMARY KEY, symbol TEXT, side TEXT,"
+        " qty REAL, filled_qty REAL)"
+    )
+    conn.commit()
+    conn.close()
+
+    store = AuditStore(str(path))
+    assert "decision_id" in [row[1] for row in store._conn.execute("PRAGMA table_info(orders)")]
+    store.close()
+
+
+def test_the_risk_verdicts_can_be_read_by_decision_id(tmp_path):
+    store = AuditStore(str(tmp_path / "audit.sqlite"))
+    store.log_risk(RiskEvaluation(decision_id="d1", passed=True))
+    store.log_risk(RiskEvaluation(decision_id="d2", passed=False, rejected_reasons=["x"]))
+    verdicts = store.risk_for(["d1", "d2"])
+    assert verdicts["d1"]["passed"] == 1
+    assert verdicts["d2"]["passed"] == 0
+    assert store.risk_for([]) == {}
     store.close()

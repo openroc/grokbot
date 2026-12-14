@@ -68,6 +68,10 @@ class ChatResult:
     prompt_tokens: int
     completion_tokens: int
     tool_calls: list[dict[str, Any]] = field(default_factory=list)
+    #: The conversation as it was sent (and, after a tool round, as it was
+    #: accumulated).  Kept verbatim so the operator can read what the model
+    #: actually saw and answered.
+    messages: list[dict[str, Any]] = field(default_factory=list)
 
 
 @dataclass
@@ -93,6 +97,12 @@ class DecisionResult:
     completion_tokens: int = 0
     error: str = ""
     degraded: bool = False
+    #: The messages that were sent to the model (system + user).
+    prompt_messages: list[dict[str, Any]] = field(default_factory=list)
+    #: The whole conversation, including tool rounds and the answers.
+    conversation: list[dict[str, Any]] = field(default_factory=list)
+    #: The raw text of the model's answer (before it was parsed).
+    assistant_content: str = ""
 
 
 class GrokClient:
@@ -292,6 +302,7 @@ class GrokClient:
             prompt_tokens=prompt_tokens,
             completion_tokens=completion_tokens,
             tool_calls=tool_calls,
+            messages=[dict(message) for message in messages],
         )
 
     # -- decisions ---------------------------------------------------------
@@ -302,6 +313,7 @@ class GrokClient:
         reported as a degraded :class:`DecisionResult`.
         """
         started = time.monotonic()
+        prompt_messages: list[dict[str, Any]] = []
         try:
             # Fail fast (and degrade) when no credential is configured: the
             # request cannot succeed without one.
@@ -313,6 +325,7 @@ class GrokClient:
                 messages[0] = {"role": "system", "content": system_prompt}
             else:
                 messages.insert(0, {"role": "system", "content": system_prompt})
+            prompt_messages = [dict(message) for message in messages]
             result = self.chat(
                 messages,
                 tools=request.tools,
@@ -389,6 +402,9 @@ class GrokClient:
                 completion_tokens=result.completion_tokens,
                 error=error,
                 degraded=True,
+                prompt_messages=prompt_messages,
+                conversation=[dict(message) for message in (result.messages or prompt_messages)],
+                assistant_content=result.content,
             )
         if not isinstance(payload, dict):
             self._stats["errors"] += 1
@@ -400,6 +416,9 @@ class GrokClient:
                 completion_tokens=result.completion_tokens,
                 error="invalid decision json: payload is not an object",
                 degraded=True,
+                prompt_messages=prompt_messages,
+                conversation=[dict(message) for message in (result.messages or prompt_messages)],
+                assistant_content=result.content,
             )
         try:
             decision = TradingDecision.from_dict(payload)
@@ -421,6 +440,9 @@ class GrokClient:
                 completion_tokens=result.completion_tokens,
                 error=f"invalid decision json: {exc}",
                 degraded=True,
+                prompt_messages=prompt_messages,
+                conversation=[dict(message) for message in (result.messages or prompt_messages)],
+                assistant_content=result.content,
             )
         return DecisionResult(
             decision=decision,
@@ -428,6 +450,9 @@ class GrokClient:
             latency_s=latency,
             prompt_tokens=result.prompt_tokens,
             completion_tokens=result.completion_tokens,
+            prompt_messages=prompt_messages,
+            conversation=[dict(message) for message in (result.messages or prompt_messages)],
+            assistant_content=result.content,
         )
 
     # -- tool calling ------------------------------------------------------
@@ -508,6 +533,9 @@ class GrokClient:
             result = self.chat(conversation, tools=tools, response_format=response_format)
             prompt_tokens += result.prompt_tokens
             completion_tokens += result.completion_tokens
+        # Keep the whole conversation (prompt, tool calls and answers) so it can
+        # be recorded verbatim.
+        result.messages = [dict(message) for message in conversation]
         if prompt_tokens != result.prompt_tokens or completion_tokens != result.completion_tokens:
             result = replace(
                 result,

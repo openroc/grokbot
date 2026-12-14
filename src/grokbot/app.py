@@ -65,6 +65,8 @@ from .risk.guards import GuardConfig, GuardSet
 from .risk.manager import RiskManager
 from .strategy.base import Action, Signal
 from .triggers import TriggerGate
+from .web.server import WebDashboard
+from .web.state import AppDashboardState
 
 logger = get_logger("app")
 
@@ -317,6 +319,8 @@ class TradingApp:
         #: Whether the operator was already warned about the token budget.
         self._budget_warned = False
         self._budget_exhausted_reported = False
+        #: The local web dashboard (only when ``web.enabled`` is set).
+        self._web: WebDashboard | None = None
 
     # -- construction -------------------------------------------------------
     def _grok_session(self) -> ResilientSession:
@@ -977,6 +981,11 @@ class TradingApp:
                     trace_id=outcome.decision_id,
                 )
             )
+            # The conversation itself is recorded verbatim, so the operator can
+            # read what the model was asked and what it answered.
+            conversation = outcome.conversation or outcome.prompt_messages
+            if conversation:
+                self.audit.log_model_messages(outcome.decision_id, conversation, time.time())
         except Exception as exc:  # noqa: BLE001 - auditing must not break the loop
             logger.warning("could not audit decision: %s", exc)
         self._check_token_budget()
@@ -1072,6 +1081,7 @@ class TradingApp:
                         status=result.ack.status.value if result.ack else "UNKNOWN",
                         filled_qty=float(result.filled_size),
                         avg_fill_price=float(result.ack.avg_price) if result.ack else 0.0,
+                        decision_id=outcome.decision_id,
                     )
                 )
         except Exception as exc:  # noqa: BLE001 - auditing must not break the loop
@@ -1188,6 +1198,11 @@ class TradingApp:
         )
         deadline = time.time() + duration_s if duration_s else None
         iterations = 0
+        if self.settings.web.enabled:
+            try:
+                self.start_web()
+            except Exception as exc:  # noqa: BLE001 - the bot must run without the dashboard
+                logger.warning("could not start the web dashboard: %s", exc)
         try:
             while not self._stop.is_set():
                 if deadline is not None and time.time() >= deadline:
@@ -1243,8 +1258,52 @@ class TradingApp:
             status.orders_blocked,
         )
 
+    # -- web dashboard ------------------------------------------------------
+    def start_web(self) -> str:
+        """Start the local web dashboard and return its URL.
+
+        The dashboard is optional (``web.enabled``) and read-only.  It runs in
+        its own thread and reads the *live* portfolio of this process, so the
+        positions it shows are the real ones and not a reconstruction.
+        """
+        if self._web is not None:
+            return self._web.url
+        web = self.settings.web
+        dashboard = WebDashboard(
+            AppDashboardState(self, candle_ttl_s=web.cache_ttl_s),
+            host=web.host,
+            port=web.port,
+            refresh_interval_s=web.refresh_interval_s,
+            candle_interval=web.candle_interval or self.settings.market_data.kline_interval,
+            candle_limit=web.candle_limit,
+            max_decisions=web.max_decisions,
+        )
+        dashboard.start()
+        self._web = dashboard
+        logger.info("web dashboard available at %s", dashboard.url)
+        return dashboard.url
+
+    def stop_web(self) -> None:
+        """Stop the web dashboard (never raises)."""
+        dashboard, self._web = self._web, None
+        if dashboard is None:
+            return
+        try:
+            dashboard.stop()
+        except Exception:  # noqa: BLE001 - shutdown must not raise
+            logger.exception("error while stopping the web dashboard")
+
+    @property
+    def web_url(self) -> str:
+        """The URL of the running dashboard (empty when it is not running)."""
+        return self._web.url if self._web is not None else ""
+
     def shutdown(self) -> None:
         """Cancel open orders and release resources."""
+        # The dashboard reads the audit store, so it has to be stopped *before*
+        # the store is closed - otherwise a request that arrives during the
+        # shutdown works on a closed database.
+        self.stop_web()
         try:
             cancelled = self.engine.cancel_all_open()
             if cancelled:

@@ -419,7 +419,30 @@ grok:
 
 ---
 
-## 13. 环境变量
+## 13. `web` —— 本地看板
+
+| 键 | 默认 | 校验 | 说明 |
+| --- | --- | --- | --- |
+| `enabled` | `false` | — | 是否在交易循环里启动看板 |
+| `host` | `"127.0.0.1"` | — | 监听地址；**默认只留在本机** |
+| `port` | `8787` | `(0, 65536)` | TCP 端口 |
+| `refresh_interval_s` | `3.0` | `> 0` | 页面自动刷新的间隔（秒） |
+| `candle_interval` | `""` | — | K 线周期；留空则用 `market_data.kline_interval` |
+| `candle_limit` | `200` | `> 0` | 图表显示的 K 线根数 |
+| `max_decisions` | `50` | `> 0` | 对话面板保留的决策条数 |
+| `cache_ttl_s` | `5.0` | `>= 0` | K 线结果的缓存时间（秒） |
+
+`grokbot web` 不受 `enabled` 限制：它总是启动看板（只读审计库视图）。
+`grokbot paper --web` / `grokbot live --web` 会在机器人运行时一起启动看板，
+此时页面显示的是**进程内的真实持仓**。
+
+改成非回环地址（如 `0.0.0.0`）时，日志会有一条警告：审计数据将可从网络访问。
+
+详见 [本地 Web 看板](WEB_DASHBOARD.md)。
+
+---
+
+## 14. 环境变量
 
 | 变量 | 作用 |
 | --- | --- |
@@ -439,6 +462,9 @@ grok:
 | `GROKBOT_XAI_MAX_TOKENS` | 覆盖 `grok.max_tokens` |
 | `GROKBOT_FEISHU_WEBHOOK` | 覆盖 `alerts.feishu_webhook` |
 | `GROKBOT_ALERT_WEBHOOK` | 覆盖 `monitoring.alert_webhook` |
+| GROKBOT_WEB_ENABLED | 覆盖 web.enabled |
+| GROKBOT_WEB_HOST | 覆盖 web.host |
+| GROKBOT_WEB_PORT | 覆盖 web.port |
 | `GROKBOT_DRY_RUN` | 覆盖 `alerts.dry_run`（`1/true/yes/on` 为真） |
 
 ### 凭证类环境变量（不经过配置系统）
@@ -455,7 +481,7 @@ grok:
 
 ---
 
-## 14. 完整示例
+## 15. 完整示例
 
 ```yaml
 mode: paper
@@ -540,6 +566,16 @@ monitoring:
   audit_db_path: "data/audit.sqlite"
   kill_switch_path: "data/kill_switch.json"
 
+web:
+  enabled: false
+  host: "127.0.0.1"
+  port: 8787
+  refresh_interval_s: 3.0
+  candle_interval: ""
+  candle_limit: 200
+  max_decisions: 50
+  cache_ttl_s: 5.0
+
 grok:
   enabled: true
   base_url: "https://api.x.ai/v1"
@@ -600,7 +636,7 @@ alerts:
 
 ---
 
-## 15. 命令行覆盖
+## 16. 命令行覆盖
 
 全局参数（放在子命令**之前**）：
 
@@ -613,7 +649,7 @@ grokbot --config /etc/grokbot/config.yaml paper --duration 600
 
 ---
 
-## 16. 密钥管理
+## 17. 密钥管理
 
 - **永远不要**把 API key 写进 `config.yaml`、`.env` 提交进仓库或日志。
 - 配置里只出现**变量名**（`grok.api_key_env`）。

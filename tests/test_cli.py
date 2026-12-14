@@ -115,3 +115,46 @@ def test_replay_without_decisions_fails_cleanly(tmp_path, capsys):
     exit_code = main(["--config", str(config), "replay"])
     assert exit_code == 2
     assert "no recorded decisions" in capsys.readouterr().err
+
+
+def test_the_web_command_serves_the_dashboard(tmp_path, capsys):
+    """`grokbot web` starts the dashboard and stops it again."""
+    import socket
+    import urllib.request
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+
+    exit_code = main(
+        [
+            "--config",
+            "config/config.yaml",
+            "web",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            str(port),
+            "--duration",
+            "3",
+        ]
+    )
+    assert exit_code == 0
+    assert "127.0.0.1" in capsys.readouterr().out
+
+
+def test_the_web_command_is_registered():
+    from grokbot.cli import build_parser
+
+    parser = build_parser()
+    args = parser.parse_args(["web", "--port", "9001"])
+    assert args.command == "web"
+    assert args.port == 9001
+
+
+def test_paper_accepts_the_web_flag():
+    from grokbot.cli import build_parser
+
+    parser = build_parser()
+    args = parser.parse_args(["paper", "--web"])
+    assert args.web is True

@@ -81,6 +81,11 @@ FIELD_TYPES: dict[str, dict[str, Any]] = {
         "error_window_s": float, "alert_webhook": str, "heartbeat_interval_s": float,
         "audit_db_path": str, "kill_switch_path": str,
     },
+    "WebConfig": {
+        "enabled": bool, "host": str, "port": int, "refresh_interval_s": float,
+        "candle_interval": str, "candle_limit": int, "max_decisions": int,
+        "cache_ttl_s": float,
+    },
     "GrokConfig": {
         "enabled": bool, "base_url": str, "model": str, "api_key_env": str,
         "temperature": float, "max_tokens": int, "timeout_s": float,
@@ -432,6 +437,47 @@ class AlertConfig:
 
 
 @dataclass
+class WebConfig:
+    """The local web dashboard.
+
+    The dashboard is a *local* tool: it binds to the loopback interface by
+    default and serves the audit data of the bot.  Nothing is sent to the
+    outside world.
+    """
+
+    #: Serve the dashboard from the trading loop (``paper`` / ``live``).
+    enabled: bool = False
+    #: Interface to bind; keep it on the loopback unless the dashboard has to
+    #: be reached from another machine (the audit data is not secret, but it
+    #: is not meant to be public either).
+    host: str = "127.0.0.1"
+    #: TCP port of the dashboard.
+    port: int = 8787
+    #: How often the browser refreshes the data (seconds).
+    refresh_interval_s: float = 3.0
+    #: Candle interval of the chart; empty inherits ``market_data.kline_interval``.
+    candle_interval: str = ""
+    #: Number of candles shown on the chart.
+    candle_limit: int = 200
+    #: Number of decisions kept in the conversation panel.
+    max_decisions: int = 50
+    #: How long a fetched candle series is reused before it is fetched again.
+    cache_ttl_s: float = 5.0
+
+    def validate(self) -> None:
+        if not (0 < int(self.port) < 65536):
+            raise ConfigError("web.port must be in (0, 65536)")
+        if self.refresh_interval_s <= 0:
+            raise ConfigError("web.refresh_interval_s must be > 0")
+        if self.candle_limit <= 0:
+            raise ConfigError("web.candle_limit must be > 0")
+        if self.max_decisions <= 0:
+            raise ConfigError("web.max_decisions must be > 0")
+        if self.cache_ttl_s < 0:
+            raise ConfigError("web.cache_ttl_s must be >= 0")
+
+
+@dataclass
 class Settings:
     """Top-level configuration."""
 
@@ -447,6 +493,7 @@ class Settings:
     triggers: TriggerConfig = field(default_factory=TriggerConfig)
     intel: IntelConfig = field(default_factory=IntelConfig)
     alerts: AlertConfig = field(default_factory=AlertConfig)
+    web: WebConfig = field(default_factory=WebConfig)
 
     # -- validation --------------------------------------------------------
     def validate(self) -> "Settings":
@@ -457,6 +504,7 @@ class Settings:
         self.triggers.validate()
         self.intel.validate()
         self.alerts.validate()
+        self.web.validate()
         if self.network.max_retries < 0:
             raise ConfigError("network.max_retries must be >= 0")
         if self.network.request_timeout_s <= 0:
@@ -648,6 +696,7 @@ def _merge_env(raw: dict[str, Any]) -> Settings:
         "triggers": TriggerConfig,
         "intel": IntelConfig,
         "alerts": AlertConfig,
+        "web": WebConfig,
     }
     kwargs: dict[str, Any] = {}
     top_fields = {f.name for f in fields(Settings)}
@@ -713,6 +762,17 @@ def _merge_env(raw: dict[str, Any]) -> Settings:
     if "GROKBOT_DRY_RUN" in env:
         section("alerts")
         kwargs["alerts"].dry_run = env["GROKBOT_DRY_RUN"].strip().lower() in {"1", "true", "yes", "on"}
+    if "GROKBOT_WEB_ENABLED" in env:
+        section("web")
+        kwargs["web"].enabled = env["GROKBOT_WEB_ENABLED"].strip().lower() in {
+            "1", "true", "yes", "on"
+        }
+    if "GROKBOT_WEB_HOST" in env:
+        section("web")
+        kwargs["web"].host = env["GROKBOT_WEB_HOST"].strip()
+    if "GROKBOT_WEB_PORT" in env:
+        section("web")
+        kwargs["web"].port = int(env["GROKBOT_WEB_PORT"])
     return Settings(**kwargs)  # type: ignore[arg-type]
 
 
@@ -728,6 +788,7 @@ __all__ = [
     "TriggerConfig",
     "IntelConfig",
     "AlertConfig",
+    "WebConfig",
     "DEFAULT_CONFIG_PATH",
     "load_dotenv",
     "resolve_proxy",

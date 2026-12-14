@@ -1,0 +1,754 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>grokbot 本地看板</title>
+<style>
+  :root {
+    --bg: #0e1116;
+    --panel: #161b22;
+    --panel-2: #1c232c;
+    --line: #2a323d;
+    --text: #e6edf3;
+    --muted: #8b949e;
+    --up: #26a69a;
+    --down: #ef5350;
+    --accent: #58a6ff;
+    --warn: #d29922;
+  }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; }
+  body {
+    background: var(--bg); color: var(--text);
+    font: 13px/1.5 "Segoe UI", "Microsoft YaHei", system-ui, sans-serif;
+    display: flex; flex-direction: column; overflow: hidden;
+  }
+  header {
+    display: flex; align-items: center; gap: 14px; flex-wrap: wrap;
+    padding: 8px 14px; background: var(--panel); border-bottom: 1px solid var(--line);
+  }
+  header h1 { font-size: 14px; margin: 0; font-weight: 600; letter-spacing: .3px; }
+  .badge {
+    padding: 1px 7px; border-radius: 10px; font-size: 11px;
+    border: 1px solid var(--line); background: var(--panel-2); color: var(--muted);
+  }
+  .badge.live { color: var(--up); border-color: #1f6f5f; }
+  .badge.derived { color: var(--warn); border-color: #5c4a12; }
+  .metrics { display: flex; gap: 16px; margin-left: auto; flex-wrap: wrap; }
+  .metric { text-align: right; }
+  .metric .k { font-size: 10px; color: var(--muted); text-transform: uppercase; letter-spacing: .5px; }
+  .metric .v { font-size: 13px; font-variant-numeric: tabular-nums; }
+  .dot { display: inline-block; width: 7px; height: 7px; border-radius: 50%; background: var(--up); margin-right: 5px; }
+  .dot.off { background: var(--down); }
+  main { flex: 1; display: flex; min-height: 0; }
+  .left { flex: 1 1 58%; display: flex; flex-direction: column; min-width: 0; border-right: 1px solid var(--line); }
+  .tabs { display: flex; gap: 6px; padding: 8px 12px; border-bottom: 1px solid var(--line); flex-wrap: wrap; }
+  .tab {
+    padding: 3px 10px; border-radius: 4px; cursor: pointer; border: 1px solid var(--line);
+    background: var(--panel-2); color: var(--muted); font-size: 12px;
+  }
+  .tab.active { color: var(--text); border-color: var(--accent); background: #16324e; }
+  .tab .pos { color: var(--up); margin-left: 5px; font-size: 11px; }
+  .chart-box { position: relative; flex: 1; min-height: 0; }
+  canvas { display: block; width: 100%; height: 100%; }
+  .tip {
+    position: absolute; pointer-events: none; display: none; z-index: 5;
+    background: rgba(13,17,23,.94); border: 1px solid var(--line); border-radius: 5px;
+    padding: 6px 8px; font-size: 11px; font-variant-numeric: tabular-nums; white-space: pre;
+    color: var(--text);
+  }
+  .legend {
+    display: flex; gap: 14px; align-items: center; flex-wrap: wrap;
+    padding: 6px 12px; border-top: 1px solid var(--line); background: var(--panel);
+    font-size: 11px; color: var(--muted);
+  }
+  .legend b { color: var(--text); font-weight: 600; }
+  .chip { display: inline-block; width: 8px; height: 8px; margin-right: 4px; border-radius: 2px; }
+  .right { flex: 1 1 42%; display: flex; flex-direction: column; min-width: 320px; }
+  .panel-head {
+    display: flex; align-items: center; gap: 10px; padding: 8px 12px;
+    border-bottom: 1px solid var(--line); background: var(--panel);
+  }
+  .panel-head h2 { font-size: 13px; margin: 0; font-weight: 600; }
+  .panel-head .hint { color: var(--muted); font-size: 11px; margin-left: auto; }
+  .feed { flex: 1; overflow-y: auto; padding: 10px 12px; }
+  .feed-stat {
+    padding: 6px 12px; border-bottom: 1px solid var(--line); background: var(--panel-2);
+    color: var(--muted); font-size: 11px; font-variant-numeric: tabular-nums;
+  }
+  .feed-stat b { color: var(--text); font-weight: 600; }
+  .card { border: 1px solid var(--line); border-radius: 6px; background: var(--panel); margin-bottom: 10px; }
+  .card-head {
+    display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+    padding: 7px 10px; border-bottom: 1px solid var(--line); background: var(--panel-2);
+    border-radius: 6px 6px 0 0;
+  }
+  .card-head .time { color: var(--muted); font-variant-numeric: tabular-nums; }
+  .card-head .sym { color: var(--accent); }
+  .tag { padding: 1px 7px; border-radius: 3px; font-size: 11px; font-weight: 600; }
+  .tag.BUY { background: rgba(38,166,154,.18); color: var(--up); }
+  .tag.SELL { background: rgba(239,83,80,.18); color: var(--down); }
+  .tag.HOLD { background: rgba(139,148,158,.16); color: var(--muted); }
+  .tag.ADJUST_SL_TP { background: rgba(210,153,34,.18); color: var(--warn); }
+  .tag.DEGRADED { background: rgba(239,83,80,.18); color: var(--down); }
+  .card-head .meta { color: var(--muted); font-size: 11px; margin-left: auto; font-variant-numeric: tabular-nums; }
+  /* Every decision card is collapsed by default: only the header is shown and
+     clicking the header expands the full conversation of that decision. */
+  .card-head { cursor: pointer; user-select: none; }
+  .card-head:hover { background: #222a35; }
+  .card-head:focus-visible { outline: 1px solid var(--accent); outline-offset: -2px; }
+  .card-head .chev {
+    display: inline-block; width: 9px; color: var(--muted); font-size: 9px;
+    transition: transform .12s ease;
+  }
+  .card.open .card-head .chev { transform: rotate(90deg); }
+  .card-body { display: none; }
+  .card.open .card-body { display: block; }
+  .card:not(.open) .card-head { border-bottom: none; border-radius: 6px; }
+  .msg { padding: 7px 10px; border-bottom: 1px solid #20262e; }
+  .msg:last-child { border-bottom: none; }
+  .msg .role { font-size: 10px; text-transform: uppercase; letter-spacing: .6px; color: var(--muted); margin-bottom: 3px; }
+  .msg .role.system { color: #a371f7; }
+  .msg .role.user { color: var(--accent); }
+  .msg .role.assistant { color: var(--up); }
+  .msg .role.tool { color: var(--warn); }
+  .msg pre {
+    margin: 0; white-space: pre-wrap; word-break: break-word; font-size: 11.5px;
+    font-family: Consolas, "Cascadia Mono", monospace; color: #c9d1d9; max-height: 260px; overflow: auto;
+  }
+  .kv { display: flex; flex-wrap: wrap; gap: 4px 14px; padding: 7px 10px; font-size: 11.5px; }
+  .kv span b { color: var(--muted); font-weight: 500; margin-right: 4px; }
+  .kv span i { font-style: normal; font-variant-numeric: tabular-nums; }
+  .verdict { padding: 7px 10px; font-size: 11.5px; border-top: 1px solid #20262e; }
+  .verdict.ok { color: var(--up); }
+  .verdict.no { color: var(--down); }
+  .verdict.idle { color: var(--muted); }
+  .empty { color: var(--muted); padding: 18px 4px; text-align: center; font-size: 12px; }
+  .err { color: var(--down); padding: 6px 12px; font-size: 11.5px; background: rgba(239,83,80,.1); }
+
+  /* The conversation column and the message bodies scroll, but they do not
+     show a vertical scrollbar - the panel is a narrow side column and the
+     bar eats the width of the text. */
+  .feed, .msg pre { scrollbar-width: none; -ms-overflow-style: none; }
+  .feed::-webkit-scrollbar, .msg pre::-webkit-scrollbar { width: 0; }
+</style>
+</head>
+<body>
+<header>
+  <h1>grokbot 本地看板</h1>
+  <span class="badge" id="mode-badge">–</span>
+  <span class="badge" id="src-badge">–</span>
+  <span class="badge" id="pos-badge" title="持仓来源">–</span>
+  <span class="badge"><span class="dot" id="live-dot"></span><span id="live-text">连接中</span></span>
+  <div class="metrics">
+    <div class="metric"><div class="k">净值</div><div class="v" id="m-equity">–</div></div>
+    <div class="metric"><div class="k">可用</div><div class="v" id="m-cash">–</div></div>
+    <div class="metric"><div class="k">持仓</div><div class="v" id="m-pos">–</div></div>
+    <div class="metric"><div class="k">决策</div><div class="v" id="m-dec">–</div></div>
+    <div class="metric"><div class="k">订单</div><div class="v" id="m-ord">–</div></div>
+    <div class="metric"><div class="k">运行</div><div class="v" id="m-uptime">–</div></div>
+  </div>
+</header>
+<main>
+  <section class="left">
+    <div class="tabs" id="tabs"></div>
+    <div class="chart-box">
+      <canvas id="chart"></canvas>
+      <div class="tip" id="tip"></div>
+    </div>
+    <div class="legend" id="legend"></div>
+  </section>
+  <aside class="right">
+    <div class="panel-head">
+      <h2>与模型的对话</h2>
+      <span class="hint" id="feed-meta">–</span>
+    </div>
+    <div class="feed-stat" id="feed-tokens" title="口径：该范围内全部决策记录的 token 用量，不受面板条数限制">Token 合计 <b>–</b></div>
+    <div class="feed" id="feed"><div class="empty">加载中…</div></div>
+  </aside>
+</main>
+
+<script>
+(function () {
+  "use strict";
+
+  var cfg = { refresh_interval_s: 3, candle_interval: "15m", candle_limit: 200, max_decisions: 50 };
+  var view = {
+    symbol: null, symbols: [], candles: [], markers: [], markersTotal: 0,
+    conversations: [], status: null, hoverIndex: null, mouse: null, onlySymbol: true,
+    expanded: {}, tokenTotals: null
+  };
+  var timer = null;
+
+  function $(id) { return document.getElementById(id); }
+  function esc(text) {
+    return String(text === null || text === undefined ? "" : text)
+      .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+  }
+  function num(value, digits) {
+    if (value === null || value === undefined || value === "") { return "–"; }
+    var parsed = Number(value);
+    if (!isFinite(parsed)) { return "–"; }
+    return parsed.toLocaleString("en-US", { minimumFractionDigits: digits, maximumFractionDigits: digits });
+  }
+  // Big counters are hard to read as raw digits, so abbreviate them the way
+  // people write big numbers: 1,109,509 -> 1.11M.  Small values keep their
+  // exact digits (with thousand separators).
+  function compact(value) {
+    if (value === null || value === undefined || value === "") { return "–"; }
+    var parsed = Number(value);
+    if (!isFinite(parsed)) { return "–"; }
+    var sign = parsed < 0 ? "-" : "";
+    var abs = Math.abs(parsed);
+    var units = [[1e12, "T"], [1e9, "B"], [1e6, "M"], [1e3, "K"]];
+    function trim(text) {
+      if (text.indexOf(".") >= 0) { return text.replace(/0+$/, "").replace(/\.$/, ""); }
+      return text;
+    }
+    for (var i = 0; i < units.length; i++) {
+      if (abs >= units[i][0]) {
+        var scaled = abs / units[i][0];
+        var text = trim(scaled.toFixed(scaled >= 100 ? 0 : 2));
+        // Rounding can push the value into the next unit (999999 -> 1000K),
+        // so walk up one step instead of showing "1000K".
+        if (Number(text) >= 1000 && i > 0) {
+          var up = abs / units[i - 1][0];
+          return sign + trim(up.toFixed(up >= 100 ? 0 : 2)) + units[i - 1][1];
+        }
+        return sign + text + units[i][1];
+      }
+    }
+    return sign + abs.toLocaleString("en-US");
+  }
+  function price(value) {
+    var parsed = Number(value);
+    if (!isFinite(parsed)) { return "–"; }
+    return parsed.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 8 });
+  }
+  function clock(seconds) {
+    if (!seconds) { return "–"; }
+    return new Date(seconds * 1000).toLocaleTimeString("zh-CN", { hour12: false });
+  }
+  function duration(seconds) {
+    if (!seconds && seconds !== 0) { return "–"; }
+    var total = Math.floor(seconds);
+    var h = Math.floor(total / 3600), m = Math.floor((total % 3600) / 60), s = total % 60;
+    return h > 0 ? (h + "时" + m + "分") : (m + "分" + s + "秒");
+  }
+  function getJSON(url) {
+    return fetch(url, { cache: "no-store" }).then(function (response) {
+      if (!response.ok) { return response.text().then(function (body) { throw new Error(body); }); }
+      return response.json();
+    });
+  }
+
+  // -- data ---------------------------------------------------------------
+  function refresh() {
+    getJSON("/api/config").then(function (data) {
+      cfg = Object.assign(cfg, data || {});
+      return getJSON("/api/status");
+    }).then(function (status) {
+      view.status = status;
+      var symbols = [];
+      (status.positions || []).forEach(function (p) { if (symbols.indexOf(p.symbol) < 0) { symbols.push(p.symbol); } });
+      (status.symbols || []).forEach(function (s) { if (symbols.indexOf(s) < 0) { symbols.push(s); } });
+      view.symbols = symbols;
+      if (!view.symbol || symbols.indexOf(view.symbol) < 0) { view.symbol = symbols[0] || null; }
+      renderHeader();
+      renderTabs();
+      if (!view.symbol) {
+        view.candles = []; view.markers = []; view.conversations = []; view.tokenTotals = null;
+        drawChart(); renderFeed();
+        return null;
+      }
+      var q = encodeURIComponent(view.symbol);
+      var interval = encodeURIComponent(cfg.candle_interval);
+      return getJSON("/api/candles?symbol=" + q + "&interval=" + interval + "&limit=" + cfg.candle_limit)
+        .then(function (payload) {
+          view.candles = payload.candles || [];
+          // The fills are filtered with the window of the candles that were
+          // just received, so the chart and the markers always agree.
+          var markerUrl = "/api/markers?symbol=" + q;
+          if (view.candles.length) {
+            var first = view.candles[0];
+            var last = view.candles[view.candles.length - 1];
+            markerUrl += "&window_start=" + first.t + "&window_end=" + (last.te || (last.t + 1));
+          }
+          return Promise.all([
+            getJSON(markerUrl),
+            // The conversations of the shown symbol: the token totals of the
+            // answer are summed over *all* recorded decisions of that symbol.
+            getJSON("/api/conversations?symbol=" + q + "&limit=" + cfg.max_decisions)
+          ]);
+        });
+    }).then(function (payload) {
+      if (!payload) { return; }
+      view.markers = payload[0].markers || [];
+      view.markersTotal = (payload[0].total === undefined || payload[0].total === null)
+        ? view.markers.length : payload[0].total;
+      view.conversations = payload[1].decisions || [];
+      view.tokenTotals = payload[1].token_totals || null;
+      drawChart();
+      renderFeed();
+      $("live-dot").className = "dot";
+      $("live-text").textContent = "已连接";
+      var err = $("err-box");
+      if (err) { err.remove(); }
+    }).catch(function (error) {
+      $("live-dot").className = "dot off";
+      $("live-text").textContent = "连接失败";
+      var box = $("err-box");
+      if (!box) {
+        box = document.createElement("div");
+        box.className = "err";
+        box.id = "err-box";
+        document.querySelector("header").appendChild(box);
+      }
+      box.textContent = "看板接口错误：" + error.message;
+    });
+  }
+
+  // -- header & tabs ------------------------------------------------------
+  function renderHeader() {
+    var s = view.status || {};
+    $("mode-badge").textContent = "模式 " + (s.mode || "–");
+    $("src-badge").textContent = s.source === "app" ? "运行中的实例" : "审计库只读视图";
+    var posBadge = $("pos-badge");
+    if (s.positions_source === "live") {
+      posBadge.textContent = "持仓：实时";
+      posBadge.className = "badge live";
+    } else {
+      posBadge.textContent = "持仓：由成交流水推导";
+      posBadge.className = "badge derived";
+    }
+    $("m-equity").textContent = s.equity === null || s.equity === undefined ? "–" : num(s.equity, 2);
+    $("m-cash").textContent = s.cash === null || s.cash === undefined ? "–" : num(s.cash, 2);
+    $("m-pos").textContent = (s.positions || []).length;
+    $("m-dec").textContent = (s.decisions || 0) + (s.degraded_decisions ? " (" + s.degraded_decisions + " 降级)" : "");
+    $("m-ord").textContent = (s.orders_submitted || 0);
+    $("m-uptime").textContent = duration(s.uptime_s);
+  }
+
+  function renderTabs() {
+    var box = $("tabs");
+    var positions = {};
+    (view.status && view.status.positions || []).forEach(function (p) { positions[p.symbol] = p; });
+    box.innerHTML = view.symbols.map(function (symbol) {
+      var active = symbol === view.symbol ? " active" : "";
+      var pos = positions[symbol];
+      var note = pos ? ("<span class='pos'>" + num(pos.size, 6) + "</span>") : "";
+      return "<div class='tab" + active + "' data-symbol='" + esc(symbol) + "'>" + esc(symbol) + note + "</div>";
+    }).join("");
+    Array.prototype.forEach.call(box.querySelectorAll(".tab"), function (tab) {
+      tab.addEventListener("click", function () {
+        view.symbol = tab.getAttribute("data-symbol");
+        renderTabs();
+        refresh();
+      });
+    });
+  }
+
+  // -- chart --------------------------------------------------------------
+  function drawChart() {
+    var canvas = $("chart");
+    var holder = canvas.parentElement;
+    var width = holder.clientWidth, height = holder.clientHeight;
+    if (!width || !height) { return; }
+    var dpr = window.devicePixelRatio || 1;
+    canvas.width = Math.round(width * dpr);
+    canvas.height = Math.round(height * dpr);
+    var ctx = canvas.getContext("2d");
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, width, height);
+
+    var candles = view.candles;
+    var padL = 8, padR = 66, padT = 10, padB = 22, volH = Math.min(70, Math.max(38, height * 0.18));
+    var plotW = width - padL - padR;
+    var plotH = height - padT - padB;
+    if (!candles.length) {
+      ctx.fillStyle = "#8b949e";
+      ctx.font = "13px sans-serif";
+      ctx.fillText("暂无 K 线数据", padL + 8, padT + 22);
+      $("legend").innerHTML = "";
+      return;
+    }
+
+    var low = Infinity, high = -Infinity, maxVol = 0;
+    candles.forEach(function (c) {
+      if (c.l < low) { low = c.l; }
+      if (c.h > high) { high = c.h; }
+      if (c.v > maxVol) { maxVol = c.v; }
+    });
+    var windowStart = candles[0].t;
+    var lastCandle = candles[candles.length - 1];
+    var windowEnd = lastCandle.te || (lastCandle.t + 1);
+    var drawn = [];
+    view.markers.forEach(function (m) {
+      var time = m.t * 1000;
+      if (time < windowStart || time > windowEnd) { return; }
+      drawn.push(m);
+      if (m.price > 0) { if (m.price < low) { low = m.price; } if (m.price > high) { high = m.price; } }
+    });
+    view.drawnMarkers = drawn.length;
+    view.outsideMarkers = Math.max(0, (view.markersTotal || 0) - drawn.length);
+    if (!isFinite(low) || !isFinite(high) || high <= low) { high = low + 1; }
+    var span = high - low;
+    low -= span * 0.06; high += span * 0.06;
+    var priceTop = padT, priceBottom = padT + plotH - volH - 6;
+    var volTop = padT + plotH - volH, volBottom = padT + plotH;
+
+    function yOf(value) { return priceBottom - ((value - low) / (high - low)) * (priceBottom - priceTop); }
+    function xOf(index) { return padL + (index + 0.5) * (plotW / candles.length); }
+    function indexAt(px) {
+      return Math.max(0, Math.min(candles.length - 1, Math.floor((px - padL) / (plotW / candles.length))));
+    }
+
+    // grid + price axis
+    ctx.strokeStyle = "#21262d"; ctx.fillStyle = "#8b949e"; ctx.font = "10px Consolas, monospace";
+    ctx.lineWidth = 1;
+    for (var g = 0; g <= 4; g++) {
+      var value = low + (high - low) * (g / 4);
+      var y = yOf(value);
+      ctx.beginPath(); ctx.moveTo(padL, y); ctx.lineTo(padL + plotW, y); ctx.stroke();
+      ctx.textAlign = "left";
+      ctx.fillText(price(value), padL + plotW + 6, y + 3);
+    }
+    // volume axis
+    ctx.strokeStyle = "#1b2129";
+    ctx.beginPath(); ctx.moveTo(padL, volTop); ctx.lineTo(padL + plotW, volTop); ctx.stroke();
+
+    // candles
+    var bodyW = Math.max(1, Math.min(14, (plotW / candles.length) * 0.68));
+    candles.forEach(function (c, i) {
+      var up = c.c >= c.o;
+      var color = up ? "#26a69a" : "#ef5350";
+      var x = xOf(i);
+      ctx.strokeStyle = color; ctx.fillStyle = color; ctx.lineWidth = 1;
+      ctx.beginPath(); ctx.moveTo(Math.round(x) + 0.5, yOf(c.h)); ctx.lineTo(Math.round(x) + 0.5, yOf(c.l)); ctx.stroke();
+      var top = yOf(Math.max(c.o, c.c)), bottom = yOf(Math.min(c.o, c.c));
+      ctx.fillRect(x - bodyW / 2, top, bodyW, Math.max(1, bottom - top));
+      if (maxVol > 0) {
+        ctx.globalAlpha = 0.35;
+        var vh = (c.v / maxVol) * (volBottom - volTop);
+        ctx.fillRect(x - bodyW / 2, volBottom - vh, bodyW, vh);
+        ctx.globalAlpha = 1;
+      }
+    });
+
+    // markers
+    var markerRows = [];
+    drawn.forEach(function (m) {
+      var time = m.t * 1000;
+      // The fill belongs to the newest candle that was already open when it
+      // happened.  A fill inside the newest (still forming) candle therefore
+      // stays on that candle instead of disappearing.
+      var index = -1;
+      for (var i = 0; i < candles.length; i++) {
+        if (candles[i].t <= time) { index = i; } else { break; }
+      }
+      if (index < 0) { return; }
+      markerRows.push({ marker: m, index: index, x: xOf(index) });
+    });
+    var buy = 0, sell = 0;
+    markerRows.forEach(function (row) {
+      var m = row.marker;
+      var candle = candles[row.index];
+      var buySide = m.side === "BUY";
+      var y = buySide ? yOf(candle.l) + 10 + (buy++ % 3) * 11 : yOf(candle.h) - 10 - (sell++ % 3) * 11;
+      ctx.fillStyle = buySide ? "#26a69a" : "#ef5350";
+      ctx.strokeStyle = "#0e1116";
+      ctx.beginPath();
+      if (buySide) {
+        ctx.moveTo(row.x, y - 7); ctx.lineTo(row.x - 5, y + 2); ctx.lineTo(row.x + 5, y + 2);
+      } else {
+        ctx.moveTo(row.x, y + 7); ctx.lineTo(row.x - 5, y - 2); ctx.lineTo(row.x + 5, y - 2);
+      }
+      ctx.closePath(); ctx.fill(); ctx.stroke();
+    });
+
+    // last price
+    var last = candles[candles.length - 1];
+    var lastY = yOf(last.c);
+    ctx.strokeStyle = "#58a6ff"; ctx.setLineDash([4, 4]);
+    ctx.beginPath(); ctx.moveTo(padL, lastY); ctx.lineTo(padL + plotW, lastY); ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.fillStyle = "#58a6ff";
+    ctx.fillRect(padL + plotW + 2, lastY - 8, padR - 6, 16);
+    ctx.fillStyle = "#0e1116"; ctx.font = "10px Consolas, monospace"; ctx.textAlign = "left";
+    ctx.fillText(price(last.c), padL + plotW + 5, lastY + 3);
+
+    // time axis
+    ctx.fillStyle = "#8b949e"; ctx.font = "10px Consolas, monospace";
+    var step = Math.max(1, Math.floor(candles.length / 6));
+    for (var i = 0; i < candles.length; i += step) {
+      var stamp = new Date(candles[i].t);
+      var label = ("0" + stamp.getHours()).slice(-2) + ":" + ("0" + stamp.getMinutes()).slice(-2);
+      ctx.textAlign = "center";
+      ctx.fillText(label, xOf(i), height - 7);
+    }
+
+    // crosshair
+    if (view.hoverIndex !== null && view.mouse) {
+      var hx = xOf(view.hoverIndex);
+      var hy = view.mouse.y;
+      ctx.strokeStyle = "#3d444d"; ctx.setLineDash([3, 3]);
+      ctx.beginPath(); ctx.moveTo(hx, padT); ctx.lineTo(hx, volBottom); ctx.stroke();
+      ctx.beginPath(); ctx.moveTo(padL, hy); ctx.lineTo(padL + plotW, hy); ctx.stroke();
+      ctx.setLineDash([]);
+      var hoverValue = high - ((hy - priceTop) / (priceBottom - priceTop)) * (high - low);
+      ctx.fillStyle = "#21262d";
+      ctx.fillRect(padL + plotW + 2, hy - 8, padR - 6, 16);
+      ctx.fillStyle = "#e6edf3"; ctx.textAlign = "left";
+      ctx.fillText(price(hoverValue), padL + plotW + 5, hy + 3);
+    }
+
+    // legend
+    var buys = drawn.filter(function (m) { return m.side === "BUY"; }).length;
+    var sells = drawn.length - buys;
+    $("legend").innerHTML =
+      "<span><span class='chip' style='background:#26a69a'></span>涨</span>" +
+      "<span><span class='chip' style='background:#ef5350'></span>跌</span>" +
+      "<span>最新 <b>" + price(last.c) + "</b></span>" +
+      "<span>成交点 <b>" + drawn.length + "</b>（买 " + buys + " / 卖 " + sells + "）</span>" +
+      (view.outsideMarkers ? "<span>窗口外 <b>" + view.outsideMarkers + "</b> 个未画</span>" : "") +
+      "<span>K 线 <b>" + candles.length + "</b> 根 · " + esc(cfg.candle_interval) + "</span>";
+    view.indexAt = indexAt;
+    view.xOf = xOf;
+    view.yOf = yOf;
+  }
+
+  // -- conversation feed --------------------------------------------------
+  // The token usage of the model.  The sum covers every recorded decision of
+  // the scope, not only the cards the panel shows (the list is limited, the
+  // token usage is a running total).
+  function renderTokenTotals() {
+    var box = $("feed-tokens");
+    var totals = view.tokenTotals;
+    if (!totals) {
+      box.innerHTML = "Token 合计 <b>–</b>";
+      box.title = "口径：该范围内全部决策记录的 token 用量，不受面板条数限制";
+      return;
+    }
+    var scope = totals.scope === "symbol"
+      ? ("当前标的 " + esc(totals.symbol || ""))
+      : "全部标的";
+    box.innerHTML =
+      "Token 合计 <b>" + compact(totals.total_tokens) + "</b> tok" +
+      " · 提示 <b>" + compact(totals.prompt_tokens) + "</b>" +
+      " / 生成 <b>" + compact(totals.completion_tokens) + "</b>" +
+      " · " + compact(totals.decisions) + " 次决策" +
+      " · " + scope;
+    box.title = "口径：" + scope + " 的全部决策记录（不受面板条数限制）\n" +
+      "合计 " + num(totals.total_tokens, 0) + " tok = 提示 " + num(totals.prompt_tokens, 0) +
+      " + 生成 " + num(totals.completion_tokens, 0) + "，" + num(totals.decisions, 0) + " 次决策";
+  }
+
+  function renderFeed() {
+    var box = $("feed");
+    var items = view.conversations.filter(function (d) {
+      return !view.onlySymbol || !view.symbol || d.symbol === view.symbol;
+    });
+    $("feed-meta").textContent = "显示 " + items.length + " 条记录" + (view.onlySymbol ? "（当前标的）" : "（全部标的）");
+    renderTokenTotals();
+    if (!items.length) {
+      box.innerHTML = "<div class='empty'>还没有与模型交互的记录</div>";
+      return;
+    }
+    // The feed is rebuilt on every poll; keep the reading position.
+    var keepScroll = box.scrollTop;
+    // The poll replaces the header the user focused on, so remember which card
+    // had the focus and give it back after the rebuild.
+    var focused = document.activeElement;
+    var activeHead = focused && focused.closest ? focused.closest(".card-head") : null;
+    var activeKey = activeHead && activeHead.parentElement && activeHead.parentElement.getAttribute
+      ? activeHead.parentElement.getAttribute("data-key") : null;
+    var seenKeys = {};
+    box.innerHTML = items.map(function (d) {
+      var decision = d.decision || {};
+      var action = String(d.action || "DEGRADED").toUpperCase();
+      var key = cardKey(d, seenKeys);
+      var open = !!view.expanded[key];
+      var messages = d.messages || [];
+      var head = "<div class='card-head' role='button' tabindex='0' aria-expanded='" + (open ? "true" : "false") + "'>" +
+        "<span class='chev'>▶</span>" +
+        "<span class='time'>" + clock(d.timestamp) + "</span>" +
+        "<span class='sym'>" + esc(d.symbol) + "</span>" +
+        "<span class='tag " + esc(action) + "'>" + esc(action) + "</span>" +
+        (decision.confidence !== undefined ? "<span class='time'>置信 " + num(decision.confidence, 2) + "</span>" : "") +
+        "<span class='meta'>" + esc(d.model || "") + " · " + num(d.latency_s, 2) + "s · " +
+        compact(d.prompt_tokens || 0) + "+" + compact(d.completion_tokens || 0) + " tok" +
+        (messages.length ? " · " + messages.length + " 条模型消息" : "") + "</span>" +
+        "</div>";
+
+      var body = "";
+      if (d.messages && d.messages.length) {
+        body += d.messages.map(function (m) {
+          var content = m.content || "";
+          var pretty = content;
+          try {
+            var parsed = JSON.parse(content);
+            if (parsed && typeof parsed === "object") { pretty = JSON.stringify(parsed, null, 2); }
+          } catch (err) { pretty = content; }
+          var role = String(m.role || "");
+          return "<div class='msg'><div class='role " + esc(role) + "'>" + esc(role) + "</div><pre>" + esc(pretty) + "</pre></div>";
+        }).join("");
+      } else {
+        body += "<div class='msg'><div class='role'>上下文摘要</div><pre>" +
+          esc(JSON.stringify(d.input_summary || {}, null, 2)) + "</pre></div>";
+      }
+
+      var kv = "<div class='kv'>";
+      if (decision.action) { kv += "<span><b>动作</b><i>" + esc(decision.action) + "</i></span>"; }
+      if (decision.position_percent !== undefined && decision.position_percent !== null) {
+        kv += "<span><b>仓位%</b><i>" + num(decision.position_percent, 2) + "</i></span>";
+      }
+      if (decision.stop_loss !== undefined && decision.stop_loss !== null) {
+        kv += "<span><b>止损</b><i>" + price(decision.stop_loss) + "</i></span>";
+      }
+      if (decision.take_profit !== undefined && decision.take_profit !== null) {
+        kv += "<span><b>止盈</b><i>" + price(decision.take_profit) + "</i></span>";
+      }
+      if (decision.time_horizon) { kv += "<span><b>周期</b><i>" + esc(decision.time_horizon) + "</i></span>"; }
+      kv += "</div>";
+      if (decision.rationale) {
+        kv += "<div class='msg'><div class='role'>理由</div><pre>" + esc(decision.rationale) + "</pre></div>";
+      }
+
+      if (d.risk) {
+        kv += "<div class='verdict " + (d.risk.passed ? "ok" : "no") + "'>" +
+          (d.risk.passed ? "风控通过" : "风控拒绝：" + esc((d.risk.rejected_reasons || []).join("；"))) + "</div>";
+      } else {
+        kv += "<div class='verdict idle'>未进入风控链路（该决策没有产生可执行订单）</div>";
+      }
+      if (d.orders && d.orders.length) {
+        kv += "<div class='kv'>" + d.orders.map(function (o) {
+          return "<span><b>" + esc(o.side) + "</b><i>" + num(o.filled_qty, 6) + " @ " + price(o.avg_fill_price || o.price) + " (" + esc(o.status) + ")</i></span>";
+        }).join("") + "</div>";
+      }
+      return "<div class='card" + (open ? " open" : "") + "' data-key='" + esc(key) + "'>" + head +
+        "<div class='card-body'>" + body + kv + "</div></div>";
+    }).join("");
+    box.scrollTop = keepScroll;
+    if (activeKey) { restoreFocus(box, activeKey); }
+  }
+
+  // -- card expand / collapse ---------------------------------------------
+  // The key identifies a card across polls. It is the decision id when the
+  // audit row has one; otherwise the symbol and timestamp, with an occurrence
+  // counter so two decisions of the same second do not share a key.
+  function cardKey(d, seen) {
+    var base = String(d.decision_id || "") || ((d.symbol || "") + "@" + (d.timestamp || 0));
+    var n = (seen && seen[base]) || 0;
+    if (seen) { seen[base] = n + 1; }
+    return n ? base + "#" + n : base;
+  }
+
+  function toggleCard(head) {
+    var card = head.parentElement;
+    if (!card || !card.getAttribute) { return; }
+    var key = card.getAttribute("data-key");
+    if (view.expanded[key]) { delete view.expanded[key]; } else { view.expanded[key] = true; }
+    var open = !!view.expanded[key];
+    if (open) { card.classList.add("open"); } else { card.classList.remove("open"); }
+    head.setAttribute("aria-expanded", open ? "true" : "false");
+  }
+
+  // The poll rebuilds the whole list, so the header the user focused on is
+  // replaced by a fresh element. Put the focus back on the same card.
+  function restoreFocus(box, key) {
+    var cards = Array.prototype.slice.call(box.querySelectorAll(".card"));
+    for (var i = 0; i < cards.length; i++) {
+      if (cards[i].getAttribute("data-key") !== key) { continue; }
+      var head = cards[i].querySelector(".card-head");
+      if (head) { head.focus(); }
+      return;
+    }
+  }
+
+  function bindFeed() {
+    var box = $("feed");
+    box.addEventListener("click", function (event) {
+      var head = event.target && event.target.closest ? event.target.closest(".card-head") : null;
+      if (head && box.contains(head)) { toggleCard(head); }
+    });
+    box.addEventListener("keydown", function (event) {
+      if (event.key !== "Enter" && event.key !== " ") { return; }
+      var head = event.target && event.target.closest ? event.target.closest(".card-head") : null;
+      if (!head || !box.contains(head)) { return; }
+      event.preventDefault();
+      toggleCard(head);
+    });
+  }
+
+  // -- events -------------------------------------------------------------
+  function bindChart() {
+    var canvas = $("chart");
+    canvas.addEventListener("mousemove", function (event) {
+      var rect = canvas.getBoundingClientRect();
+      var x = event.clientX - rect.left;
+      var y = event.clientY - rect.top;
+      view.mouse = { x: x, y: y };
+      if (view.indexAt) { view.hoverIndex = view.indexAt(x); }
+      drawChart();
+      showTip(x, y);
+    });
+    canvas.addEventListener("mouseleave", function () {
+      view.hoverIndex = null; view.mouse = null;
+      $("tip").style.display = "none";
+      drawChart();
+    });
+    canvas.addEventListener("click", function (event) {
+      if (!view.onlySymbol) { return; }
+      var rect = canvas.getBoundingClientRect();
+      var x = event.clientX - rect.left;
+      var index = view.indexAt ? view.indexAt(x) : null;
+      if (index === null || !view.candles.length) { return; }
+      var candle = view.candles[index];
+      var markers = view.markers.filter(function (m) {
+        var time = m.t * 1000;
+        return time >= candle.t && time < (candle.te || candle.t + 1);
+      });
+      if (markers.length) {
+        $("feed").scrollTop = 0;
+      }
+    });
+  }
+
+  function showTip(x, y) {
+    var tip = $("tip");
+    if (view.hoverIndex === null || !view.candles.length) { tip.style.display = "none"; return; }
+    var candle = view.candles[view.hoverIndex];
+    var time = new Date(candle.t);
+    var text = time.toLocaleString("zh-CN", { hour12: false }) + "\n" +
+      "开 " + price(candle.o) + "  高 " + price(candle.h) + "\n" +
+      "低 " + price(candle.l) + "  收 " + price(candle.c) + "\n" +
+      "量 " + num(candle.v, 2);
+    tip.textContent = text;
+    tip.style.display = "block";
+    var holder = canvasHolder();
+    var left = x + 14, top = y + 14;
+    if (left + 180 > holder.clientWidth) { left = x - 190; }
+    if (top + 90 > holder.clientHeight) { top = Math.max(0, holder.clientHeight - 90); }
+    tip.style.left = left + "px";
+    tip.style.top = top + "px";
+  }
+  function canvasHolder() { return $("chart").parentElement; }
+
+  // -- boot ---------------------------------------------------------------
+  function boot() {
+    bindChart();
+    bindFeed();
+    refresh();
+    timer = setInterval(refresh, Math.max(1, cfg.refresh_interval_s) * 1000);
+    window.addEventListener("resize", function () { drawChart(); });
+  }
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", boot);
+  } else {
+    boot();
+  }
+})();
+</script>
+</body>
+</html>

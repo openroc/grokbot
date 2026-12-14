@@ -96,7 +96,22 @@ CREATE TABLE IF NOT EXISTS orders (
     filled_qty REAL NOT NULL,
     avg_fill_price REAL NOT NULL,
     pnl REAL NOT NULL,
-    timestamp REAL NOT NULL
+    timestamp REAL NOT NULL,
+    decision_id TEXT NOT NULL DEFAULT ''
+);
+
+-- The verbatim conversation with the model: the messages that were sent and
+-- the answers that came back.  ``decisions.input_summary`` only holds a
+-- *summary* of the context and ``decisions.raw_response`` the parsed
+-- proposal, so neither can reproduce what was actually exchanged.
+CREATE TABLE IF NOT EXISTS model_messages (
+    decision_id TEXT NOT NULL,
+    seq INTEGER NOT NULL,
+    role TEXT NOT NULL,
+    content TEXT NOT NULL,
+    tool_calls TEXT NOT NULL,
+    timestamp REAL NOT NULL,
+    PRIMARY KEY (decision_id, seq)
 );
 
 CREATE TABLE IF NOT EXISTS system_events (
@@ -155,6 +170,20 @@ class OrderRecord:
     avg_fill_price: float = 0.0
     pnl: float = 0.0
     timestamp: float = field(default_factory=time.time)
+    #: The decision that produced this order (empty for orders without one).
+    decision_id: str = ""
+
+
+@dataclass
+class ModelMessage:
+    """One message of the conversation with the model."""
+
+    decision_id: str
+    seq: int = 0
+    role: str = ""
+    content: str = ""
+    tool_calls: str = ""
+    timestamp: float = field(default_factory=time.time)
 
 
 @dataclass
@@ -173,22 +202,60 @@ class AuditStore:
 
     Args:
         path: database file; the parent directory is created when missing.
+        read_only: open the database read-only (the file is never created and
+            never written).  A missing file yields an empty in-memory store, so
+            a read-only viewer can start before the bot has ever run.
     """
 
-    TABLES = ("decisions", "risk_evaluations", "orders", "system_events")
+    TABLES = ("decisions", "risk_evaluations", "orders", "model_messages", "system_events")
 
-    def __init__(self, path: str = "data/audit.sqlite") -> None:
+    def __init__(self, path: str = "data/audit.sqlite", *, read_only: bool = False) -> None:
         self.path = Path(path)
+        self.read_only = bool(read_only)
         parent = self.path.parent
-        if str(parent) not in ("", "."):
+        if not self.read_only and str(parent) not in ("", "."):
             parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.Lock()
-        self._conn = sqlite3.connect(self.path, isolation_level=None, check_same_thread=False)
-        self._conn.row_factory = sqlite3.Row
-        self._conn.execute("PRAGMA journal_mode=WAL")
-        with self._lock:
-            self._conn.executescript(SCHEMA)
-        logger.debug("audit store opened at %s", self.path)
+        if self.read_only:
+            self._conn = self._connect_read_only()
+        else:
+            self._conn = sqlite3.connect(self.path, isolation_level=None, check_same_thread=False)
+            self._conn.row_factory = sqlite3.Row
+            self._conn.execute("PRAGMA journal_mode=WAL")
+            with self._lock:
+                self._conn.executescript(SCHEMA)
+                self._migrate()
+        logger.debug("audit store opened at %s (read_only=%s)", self.path, self.read_only)
+
+    # -- setup --------------------------------------------------------------
+    def _connect_read_only(self) -> sqlite3.Connection:
+        """Open the database read-only (or an empty in-memory store)."""
+        if not self.path.exists():
+            logger.warning("audit database %s does not exist yet - serving empty data", self.path)
+            conn = sqlite3.connect(":memory:", isolation_level=None, check_same_thread=False)
+            conn.executescript(SCHEMA)
+            conn.row_factory = sqlite3.Row
+            return conn
+        uri = "file:" + str(self.path.resolve()).replace("\\", "/") + "?mode=ro"
+        conn = sqlite3.connect(uri, uri=True, isolation_level=None, check_same_thread=False)
+        conn.row_factory = sqlite3.Row
+        return conn
+
+    def _migrate(self) -> None:
+        """Add columns that older databases do not have yet.
+
+        ``CREATE TABLE IF NOT EXISTS`` never touches an existing table, so a
+        database written by an older version keeps its old shape.  The extra
+        columns are added here so the store keeps working on an existing file.
+        """
+        columns = {
+            row[1] for row in self._conn.execute("PRAGMA table_info(orders)").fetchall()
+        }
+        if "decision_id" not in columns:
+            self._conn.execute(
+                "ALTER TABLE orders ADD COLUMN decision_id TEXT NOT NULL DEFAULT ''"
+            )
+            logger.info("migrated the audit database: added orders.decision_id")
 
     # -- writes ------------------------------------------------------------
     def log_decision(self, entry: AIDecisionLog) -> None:
@@ -214,6 +281,43 @@ class AuditStore:
                 ),
             )
 
+    def log_model_messages(
+        self, decision_id: str, messages: list[dict[str, Any]], timestamp: float | None = None
+    ) -> None:
+        """Record the conversation with the model of one decision.
+
+        Args:
+            decision_id: The decision the messages belong to.
+            messages: The chat messages, each with a ``role`` and a ``content``
+                (and optionally ``tool_calls``).
+            timestamp: Time of the exchange (defaults to now).
+        """
+        if not decision_id or not messages:
+            return
+        stamp = float(timestamp if timestamp is not None else time.time())
+        rows = []
+        for seq, message in enumerate(messages):
+            if not isinstance(message, dict):
+                continue
+            rows.append(
+                (
+                    decision_id,
+                    seq,
+                    str(message.get("role") or ""),
+                    str(message.get("content") or ""),
+                    json.dumps(message.get("tool_calls") or [], ensure_ascii=False, default=str),
+                    stamp,
+                )
+            )
+        if not rows:
+            return
+        with self._lock:
+            self._conn.executemany(
+                "INSERT OR REPLACE INTO model_messages (decision_id, seq, role, content,"
+                " tool_calls, timestamp) VALUES (?,?,?,?,?,?)",
+                rows,
+            )
+
     def log_risk(self, entry: RiskEvaluation) -> None:
         """Record one risk evaluation."""
         with self._lock:
@@ -235,8 +339,8 @@ class AuditStore:
         with self._lock:
             self._conn.execute(
                 "INSERT OR REPLACE INTO orders (client_order_id, exchange_order_id, symbol, side,"
-                " order_type, qty, price, status, filled_qty, avg_fill_price, pnl, timestamp)"
-                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                " order_type, qty, price, status, filled_qty, avg_fill_price, pnl, timestamp,"
+                " decision_id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (
                     entry.client_order_id,
                     entry.exchange_order_id,
@@ -250,6 +354,7 @@ class AuditStore:
                     entry.avg_fill_price,
                     entry.pnl,
                     entry.timestamp,
+                    entry.decision_id,
                 ),
             )
 
@@ -282,6 +387,39 @@ class AuditStore:
             rows = self._conn.execute(query, params).fetchall()
         return [dict(row) for row in rows]
 
+    def token_totals(self, symbol: str | None = None) -> dict[str, int]:
+        """Return the summed token counters of the recorded decisions.
+
+        The numbers cover *every* recorded decision, not only the rows the
+        dashboard shows: the conversation panel is limited to the last few
+        decisions, but the token usage is a running total.
+
+        Args:
+            symbol: Restrict the sum to one symbol (``None`` sums them all).
+
+        Returns:
+            The number of decisions and their prompt / completion tokens.
+        """
+        query = (
+            "SELECT COUNT(*) AS decisions,"
+            " COALESCE(SUM(prompt_tokens), 0) AS prompt_tokens,"
+            " COALESCE(SUM(completion_tokens), 0) AS completion_tokens"
+            " FROM decisions"
+        )
+        params: list[Any] = []
+        if symbol is not None:
+            query += " WHERE symbol = ?"
+            params.append(symbol.upper())
+        with self._lock:
+            row = self._conn.execute(query, params).fetchone()
+        if row is None:  # pragma: no cover - an aggregate always returns a row
+            return {"decisions": 0, "prompt_tokens": 0, "completion_tokens": 0}
+        return {
+            "decisions": int(row["decisions"] or 0),
+            "prompt_tokens": int(row["prompt_tokens"] or 0),
+            "completion_tokens": int(row["completion_tokens"] or 0),
+        }
+
     def risk_evaluations(self, limit: int = 100) -> list[dict[str, Any]]:
         """Return risk evaluations, newest first."""
         with self._lock:
@@ -290,13 +428,54 @@ class AuditStore:
             ).fetchall()
         return [dict(row) for row in rows]
 
-    def orders(self, limit: int = 100) -> list[dict[str, Any]]:
-        """Return orders, newest first."""
+    def orders(self, limit: int = 100, symbol: str | None = None) -> list[dict[str, Any]]:
+        """Return orders, newest first (optionally filtered by symbol)."""
+        query = "SELECT * FROM orders"
+        params: list[Any] = []
+        if symbol is not None:
+            query += " WHERE symbol = ?"
+            params.append(symbol.upper())
+        query += " ORDER BY timestamp DESC LIMIT ?"
+        params.append(int(limit))
+        with self._lock:
+            rows = self._conn.execute(query, params).fetchall()
+        return [dict(row) for row in rows]
+
+    def model_messages(self, decision_id: str) -> list[dict[str, Any]]:
+        """Return the recorded conversation of one decision, oldest first."""
+        if not decision_id:
+            return []
+        with self._lock:
+            try:
+                rows = self._conn.execute(
+                    "SELECT * FROM model_messages WHERE decision_id = ? ORDER BY seq ASC",
+                    (decision_id,),
+                ).fetchall()
+            except sqlite3.OperationalError:
+                # An audit file written before the conversations were recorded
+                # does not have the table yet.
+                return []
+        return [dict(row) for row in rows]
+
+    def decision_ids(self, limit: int = 100) -> list[str]:
+        """Return the ids of the most recent decisions (newest first)."""
         with self._lock:
             rows = self._conn.execute(
-                "SELECT * FROM orders ORDER BY timestamp DESC LIMIT ?", (int(limit),)
+                "SELECT decision_id FROM decisions ORDER BY timestamp DESC LIMIT ?", (int(limit),)
             ).fetchall()
-        return [dict(row) for row in rows]
+        return [str(row[0]) for row in rows]
+
+    def risk_for(self, decision_ids: list[str]) -> dict[str, dict[str, Any]]:
+        """Return the risk verdicts of the given decisions, keyed by decision id."""
+        if not decision_ids:
+            return {}
+        placeholders = ",".join("?" for _ in decision_ids)
+        with self._lock:
+            rows = self._conn.execute(
+                f"SELECT * FROM risk_evaluations WHERE decision_id IN ({placeholders})",
+                list(decision_ids),
+            ).fetchall()
+        return {str(row["decision_id"]): dict(row) for row in rows}
 
     def events(self, limit: int = 100) -> list[dict[str, Any]]:
         """Return system events, newest first."""
@@ -311,7 +490,11 @@ class AuditStore:
         result: dict[str, int] = {}
         with self._lock:
             for table in self.TABLES:
-                row = self._conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()
+                try:
+                    row = self._conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()
+                except sqlite3.OperationalError:
+                    result[table] = 0
+                    continue
                 result[table] = int(row[0]) if row else 0
         return result
 
@@ -325,6 +508,7 @@ __all__ = [
     "AIDecisionLog",
     "RiskEvaluation",
     "OrderRecord",
+    "ModelMessage",
     "SystemEvent",
     "AuditStore",
     "context_summary",

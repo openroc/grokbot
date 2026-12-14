@@ -1,6 +1,6 @@
 # grokbot verification report
 
-- Generated: `2026-12-13T08:57:49+00:00`
+- Generated: `2026-12-14T03:09:58+00:00`
 - Python: `3.11.15`
 - Platform: `Windows 10 (AMD64)`
 - Command: `python scripts/verify.py`
@@ -10,12 +10,12 @@
 | metric | value |
 | --- | --- |
 | exit code | 0 |
-| tests collected | 528 |
-| passed | 528 |
+| tests collected | 591 |
+| passed | 591 |
 | failed | 0 |
 | errors | 0 |
 | skipped | 0 |
-| duration | 19.961 s |
+| duration | 31.226 s |
 
 ### Test files
 
@@ -23,10 +23,10 @@
 | --- | --- | --- |
 | `tests/test_alerts.py` | 16/16 passed | |
 | `tests/test_app.py` | 11/11 passed | |
-| `tests/test_audit.py` | 5/5 passed | |
+| `tests/test_audit.py` | 10/10 passed | |
 | `tests/test_binance.py` | 11/11 passed | |
-| `tests/test_cli.py` | 8/8 passed | |
-| `tests/test_config.py` | 9/9 passed | |
+| `tests/test_cli.py` | 11/11 passed | |
+| `tests/test_config.py` | 14/14 passed | |
 | `tests/test_decision.py` | 14/14 passed | |
 | `tests/test_engine.py` | 9/9 passed | |
 | `tests/test_features.py` | 10/10 passed | |
@@ -60,6 +60,7 @@
 | `tests/test_simulation.py` | 11/11 passed | |
 | `tests/test_strategy.py` | 10/10 passed | |
 | `tests/test_triggers.py` | 8/8 passed | |
+| `tests/test_web.py` | 50/50 passed | |
 
 No failing tests.
 
@@ -67,8 +68,8 @@ No failing tests.
 
 | scenario | seed | steps | reject rate | fill ratio | trades | return | max DD | Sharpe | risk blocks | exit |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| calm | 42 | 400 | 0.0 | 1.0 | 29 | -0.27% | 0.75% | -0.300 | 77 | 0 |
-| volatile | 13 | 400 | 0.0 | 1.0 | 7 | -0.35% | 1.91% | -0.075 | 0 | 0 |
+| calm | 42 | 400 | 0.0 | 1.0 | 29 | -0.00% | 0.01% | -0.302 | 77 | 0 |
+| volatile | 13 | 400 | 0.0 | 1.0 | 7 | -0.00% | 0.02% | -0.088 | 0 | 0 |
 | illiquid | 7 | 400 | 0.0 | 1.0 | 0 | 0.00% | 0.00% | 0.000 | 0 | 0 |
 | stressed | 99 | 400 | 0.25 | 0.6 | 0 | 0.00% | 0.00% | 0.000 | 0 | 0 |
 
@@ -76,7 +77,7 @@ No failing tests.
 
 ## Determinism check
 
-- Two consecutive runs of the same seeded simulation produced identical output (sha256[:16] = `0c6df5c0cbb9f7b8`).
+- Two consecutive runs of the same seeded simulation produced identical output (sha256[:16] = `0121c20adca20158`).
 
 ## Environment constraints
 

@@ -239,6 +239,17 @@ grokbot alerts-test --kind risk_block --severity critical
 | `circuit_breaker` | critical |
 | `kill_switch` | critical |
 
+### 5.4 本地看板
+
+只读的本地网页，实时看 K 线、买卖点和与模型的对话。
+
+```bash
+grokbot paper --web        # 跟机器人一起跑，持仓是实时的
+grokbot web                # 独立查看审计库（机器人不用在跑）
+```
+
+默认地址 <http://127.0.0.1:8787/>。详见 [本地 Web 看板](WEB_DASHBOARD.md)。
+
 ---
 
 ## 6. 紧急停止
@@ -406,6 +417,9 @@ grokbot kill-switch toggle
 | `grokbot kill-switch engage` | **不退出进程**，只是停止下单；进程继续跑 |
 
 注意：**kill switch 不等于停机**。要真正停机请 Ctrl+C 或设置 `duration`/`iterations`。
+
+`shutdown()` 的顺序是：撤单 → **停掉看板线程** → 关审计库 → 关 HTTP 会话。
+看板排在关库之前，因为它要读审计库；顺序反了会出现「请求打到已关闭的数据库」。
 
 ---
 

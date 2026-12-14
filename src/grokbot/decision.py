@@ -372,6 +372,12 @@ class DecisionOutcome:
     completion_tokens: int = 0
     decision_id: str = ""
     rejected_reason: str = ""
+    #: The messages that were sent to the model (system + user).
+    prompt_messages: list[dict[str, Any]] = field(default_factory=list)
+    #: The whole conversation with the model, including the tool rounds.
+    conversation: list[dict[str, Any]] = field(default_factory=list)
+    #: The raw text of the model's answer (before it was parsed).
+    assistant_content: str = ""
 
     @property
     def actionable(self) -> bool:
@@ -510,6 +516,9 @@ class DecisionEngine:
             prompt_tokens=result.prompt_tokens,
             completion_tokens=result.completion_tokens,
             decision_id=uuid.uuid4().hex,
+            prompt_messages=list(result.prompt_messages),
+            conversation=list(result.conversation),
+            assistant_content=result.assistant_content,
         )
         if result.decision is None:
             outcome.signal = self._hold(symbol, f"decision unavailable: {result.error or 'degraded'}")
