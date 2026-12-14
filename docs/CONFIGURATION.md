@@ -230,7 +230,8 @@ pip install "grokbot[proxy]"
 | `api_key_env` | `XAI_API_KEY` | — | **存放密钥的环境变量名**（不是密钥本身） |
 | `temperature` | `0.2` | `[0,2]` | 采样温度 |
 | `max_tokens` | `1024` | `> 0` | 单次最大输出 token |
-| `timeout_s` | `30.0` | `> 0` | 硬超时；超时降级 HOLD |
+| `timeout_s` | `15.0` | `> 0` | **单次** HTTP 请求的超时（模型端点） |
+| `decision_timeout_s` | `120.0` | `≥ 0` | 一次**决策**的硬超时（含全部 HTTP 重试）；`0` = 按 HTTP 预算自动推导 |
 | `max_tool_rounds` | `3` | `≥ 0` | 工具调用最大轮数 |
 | `daily_token_budget` | `2000000` | `≥ 0` | 每日 token 上限；`0` = 不限。剩余不足 20% 时告警一次，耗尽后所有决策降级为 HOLD |
 | `enable_live_search` | `false` | — | 是否启用服务端 `web_search` |
@@ -238,6 +239,23 @@ pip install "grokbot[proxy]"
 | `system_prompt` | `""` | — | 自定义系统提示词；留空用内置 |
 | `price_band_pct` | `0.02` | `[0,1]` | 模型价格与市价的最大允许距离 |
 | `proxy` | `""` | — | 模型端点专用代理：留空=继承 `network.proxy`，`none`/`direct`=直连 |
+
+> **两层超时，不要混用**
+>
+> | 层 | 配置项 | 覆盖范围 | 出厂值 |
+> | --- | --- | --- | --- |
+> | 单次 HTTP 请求 | `grok.timeout_s` | 一次请求（它自己的读超时） | 15 s |
+> | 一次决策 | `grok.decision_timeout_s` | 模型调用 **+ 全部 HTTP 重试** | 120 s |
+>
+> HTTP 重试预算是
+> `grok.timeout_s × (network.max_retries + 1) + network.backoff_max_s × network.max_retries`
+> （出厂 = 15 × 4 + 8 × 3 = **84 秒**）。**决策超时必须 ≥ 这个预算**：否则决策层会在重试
+> 成功之前放弃，把本可以拿到的答复连同它消耗的 token 一起丢掉。
+> （2026-12-14 18:01 实测：第一次请求读超时，重试 6 秒后成功，但决策层已经放弃，
+> 这一轮白烧 3309 + 342 token。）
+>
+> 显式写成小于该预算的值会在启动时被 `ConfigError` 拒绝；写 `0` 则按预算自动推导
+> （预算 + 10 秒余量）。
 
 ### 9.1 指向 OpenAI 兼容网关
 
@@ -583,7 +601,8 @@ grok:
   api_key_env: "XAI_API_KEY"
   temperature: 0.2
   max_tokens: 1024
-  timeout_s: 30.0
+  timeout_s: 15.0
+  decision_timeout_s: 120.0
   max_tool_rounds: 3
   daily_token_budget: 2000000
   enable_live_search: false

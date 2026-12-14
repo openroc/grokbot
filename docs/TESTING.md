@@ -102,6 +102,7 @@ python -m pytest --cov=grokbot --cov-report=term-missing
 | `tests/test_fix_news_rate_limit.py` | 新闻触发只看新条目（旧条目不再重复触发、陈旧摘要不再饿死 timer、已看条目上限 500、新闻键构造）、HTTP 429 不重试且按主机冷却（冷却期不发请求、只影响该主机、成功清零、连续 429 翻倍、`Retry-After` 生效、冷却参数来自配置） |
 | `tests/test_fix_intel_timeout.py` | 新闻抓取的超时/重试/并发（出厂不重试：卡住的源只付一次超时；重试开启时超时重试一次后放弃、429 不重试、四个源并发只付一个超时、并发结果与串行一致、单个源失败不带崩整批、一个会话被多线程共用时计数不丢） |
 | `tests/test_fix_adjust_sl_tp.py` | `ADJUST_SL_TP` 的映射与筛查（有持仓才可调、只能在正确一侧、只能收紧、`null` = 保持不变、不是订单因而 `is_actionable` 为假、执行引擎拒绝、主循环写回保护价位且未提及的价位保持原值、空仓不生效、上下文里带当前保护位） |
+| `tests/test_fix_degraded_reporting.py` | 降级的可观测性（决策超时与 HTTP 重试预算分层：预算推导、显式超时、显式值小于 HTTP 预算即 `ConfigError`、引擎优先用决策超时；`decisions.error` 落库与旧库 `ALTER TABLE` 迁移；超时后晚到的调用经 `usage_sink` 回写真实 token 与更具体的原因，占位原因让位给具体原因、含糊原因不覆盖具体原因；看板 payload 带 `error`；前端文案区分 HOLD 与 DEGRADED） |
 
 ### 关键测试点
 

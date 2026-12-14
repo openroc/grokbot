@@ -14,6 +14,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Mapping
 
+from .errors import merge_reason
 from .logging_setup import get_logger
 
 logger = get_logger("audit")
@@ -72,7 +73,10 @@ CREATE TABLE IF NOT EXISTS decisions (
     latency_s REAL NOT NULL,
     prompt_tokens INTEGER NOT NULL,
     completion_tokens INTEGER NOT NULL,
-    trace_id TEXT NOT NULL
+    trace_id TEXT NOT NULL,
+    -- Why the decision was degraded (empty for a normal decision).  Without
+    -- it a degraded row only says *that* something went wrong, not *what*.
+    error TEXT NOT NULL DEFAULT ''
 );
 
 CREATE TABLE IF NOT EXISTS risk_evaluations (
@@ -140,6 +144,8 @@ class AIDecisionLog:
     prompt_tokens: int = 0
     completion_tokens: int = 0
     trace_id: str = ""
+    #: Why the decision was degraded (empty for a normal decision).
+    error: str = ""
 
 
 @dataclass
@@ -256,6 +262,14 @@ class AuditStore:
                 "ALTER TABLE orders ADD COLUMN decision_id TEXT NOT NULL DEFAULT ''"
             )
             logger.info("migrated the audit database: added orders.decision_id")
+        decision_columns = {
+            row[1] for row in self._conn.execute("PRAGMA table_info(decisions)").fetchall()
+        }
+        if "error" not in decision_columns:
+            self._conn.execute(
+                "ALTER TABLE decisions ADD COLUMN error TEXT NOT NULL DEFAULT ''"
+            )
+            logger.info("migrated the audit database: added decisions.error")
 
     # -- writes ------------------------------------------------------------
     def log_decision(self, entry: AIDecisionLog) -> None:
@@ -264,7 +278,7 @@ class AuditStore:
             self._conn.execute(
                 "INSERT OR REPLACE INTO decisions (decision_id, timestamp, symbol, model_name,"
                 " prompt_version, input_summary, raw_response, action, latency_s, prompt_tokens,"
-                " completion_tokens, trace_id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                " completion_tokens, trace_id, error) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (
                     entry.decision_id,
                     entry.timestamp,
@@ -278,8 +292,56 @@ class AuditStore:
                     entry.prompt_tokens,
                     entry.completion_tokens,
                     entry.trace_id,
+                    entry.error,
                 ),
             )
+
+    def update_decision_usage(
+        self,
+        decision_id: str,
+        prompt_tokens: int,
+        completion_tokens: int,
+        error: str = "",
+    ) -> bool:
+        """Correct the token counters (and the reason) of a recorded decision.
+
+        A decision that hit the decision-layer timeout is written before the
+        model call is over: the call itself keeps running in the background
+        and may still spend tokens (and may still fail with a more precise
+        reason).  This method patches the recorded row once the late result
+        is known, so the token totals do not under-report the round.
+
+        The recorded reason is only replaced when the new one carries more
+        information: the "we stopped waiting" placeholder always yields to a
+        reason that names the actual failure, a vaguer one does not overwrite
+        a precise reason.
+
+        Returns:
+            ``True`` when a row was updated, ``False`` when there was none.
+        """
+        if self.read_only or not decision_id:
+            return False
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT prompt_tokens, completion_tokens, error FROM decisions"
+                " WHERE decision_id = ?",
+                (decision_id,),
+            ).fetchone()
+            if row is None:
+                return False
+            # The late call is the same call: its counters are authoritative,
+            # but a zero must never wipe a count that was already recorded.
+            prompt_tokens = max(int(row["prompt_tokens"] or 0), int(prompt_tokens or 0))
+            completion_tokens = max(
+                int(row["completion_tokens"] or 0), int(completion_tokens or 0)
+            )
+            reason = merge_reason(row["error"] or "", error)
+            self._conn.execute(
+                "UPDATE decisions SET prompt_tokens = ?, completion_tokens = ?, error = ?"
+                " WHERE decision_id = ?",
+                (prompt_tokens, completion_tokens, reason, decision_id),
+            )
+            return True
 
     def log_model_messages(
         self, decision_id: str, messages: list[dict[str, Any]], timestamp: float | None = None

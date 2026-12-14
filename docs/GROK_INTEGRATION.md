@@ -44,7 +44,8 @@ grok:
   api_key_env: "XAI_API_KEY"     # 只写变量名，永远不写密钥本身
   temperature: 0.2
   max_tokens: 1024
-  timeout_s: 30.0                # 硬超时；超时即降级 HOLD
+  timeout_s: 15.0                # 单次 HTTP 请求超时
+  decision_timeout_s: 120.0      # 一次决策的硬超时（含全部 HTTP 重试）；超时即降级 HOLD
   max_tool_rounds: 3
   daily_token_budget: 2000000
   enable_live_search: false
@@ -242,11 +243,19 @@ xAI 支持 `conversation_id`（以及 `x-grok-conv-id` 请求头）做会话缓�
 ```
 DecisionEngine._call()
  └─ ThreadPoolExecutor(max_workers=1).submit(client.decide)
-      └─ future.result(timeout=grok.timeout_s)
+      └─ future.result(timeout=grok.decision_timeout_s)
            ├─ 正常返回 → 解析 → 筛查
            └─ FutureTimeout → cancel() → DecisionResult(decision=None, degraded=True,
-                                                       error="timeout after 30s")
+                                                       error="decision timeout after 120s …")
 ```
+
+> 超时那一行先记的是**占位原因**（只说「不再等了」，不说「为什么」），
+> 后台调用结束后会把真实原因替换掉——见本节末尾。
+
+**两层超时**：决策层等的是 `grok.decision_timeout_s`（一次决策，含全部 HTTP 重试），
+HTTP 层等的是 `grok.timeout_s`（单次请求）。决策超时必须覆盖重试预算，否则会把
+本可成功的重试连同它的 token 一起丢掉——详见
+[`CONFIGURATION.md` §9「两层超时」](CONFIGURATION.md#9-grok--模型)。
 
 `GrokClient.decide()` 内部把下列错误全部转成降级结果（`decision=None`）：
 
@@ -263,7 +272,27 @@ DecisionEngine._call()
 模型不可用时，机器人不会停止交易循环，也不会做出任何未经校验的动作。
 
 > 硬超时用的是独立线程，而不是 `requests` 的 socket 超时。
-> 这样即使底层 socket 卡死，上层也能在 `timeout_s` 后立刻放弃这一轮。
+> 这样即使底层 socket 卡死，上层也能在 `decision_timeout_s` 后立刻放弃这一轮。
+
+**降级原因会被记录下来**：降级时 `outcome.error` 写入 `decisions.error` 列（新建库即带该列，
+旧库启动时自动 `ALTER TABLE` 补上），看板在卡片里直接显示「降级原因」。此前该列不存在，
+降级行只有 `action=DEGRADED`，只能靠翻日志才知道到底是超时、限流还是 Schema 不符。
+
+**被放弃的那次调用不会白烧 token**：决策层超时后，模型调用**仍在后台继续**（HTTP 重试可能
+仍然成功）。它结束时会把真实消耗的 `prompt_tokens` / `completion_tokens` 回写到那一行
+`decisions`，看板的「Token 合计」因此不再低估。
+
+回写原因时有一条**信息量优先**规则（`errors.merge_reason`）：
+
+| 已记录的原因 | 新学到的原因 | 结果 |
+| --- | --- | --- |
+| 空 | 任意 | 用新原因 |
+| 占位原因（`decision timeout after …`） | 具体原因（`HTTP 429 …`） | **用具体原因**（占位永远让位） |
+| 具体原因 | 占位原因 | 保留具体原因 |
+| 具体原因 | 含糊原因（`late model call failed: …`） | 保留具体原因 |
+| 具体原因 | 更长的具体原因 | 用更长的那个 |
+
+因此超时那一行最终显示的是**真实失败原因**，而不是笼统的「超时了」。
 
 ---
 

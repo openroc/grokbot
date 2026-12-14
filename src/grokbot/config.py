@@ -89,6 +89,7 @@ FIELD_TYPES: dict[str, dict[str, Any]] = {
     "GrokConfig": {
         "enabled": bool, "base_url": str, "model": str, "api_key_env": str,
         "temperature": float, "max_tokens": int, "timeout_s": float,
+        "decision_timeout_s": float,
         "max_tool_rounds": int, "daily_token_budget": int, "enable_live_search": bool,
         "conversation_id": str, "system_prompt": str, "price_band_pct": float,
         "proxy": str,
@@ -305,7 +306,14 @@ class GrokConfig:
     api_key_env: str = "XAI_API_KEY"
     temperature: float = 0.2
     max_tokens: int = 1024
+    #: Timeout of a *single* HTTP request to the model endpoint.  The HTTP
+    #: layer may retry such a request, so this is not the time the decision
+    #: layer is willing to wait.
     timeout_s: float = 30.0
+    #: Hard timeout of one whole decision (model call *including* all HTTP
+    #: retries).  ``0`` derives it from the HTTP budget, see
+    #: :meth:`Settings.decision_timeout_s`.
+    decision_timeout_s: float = 0.0
     max_tool_rounds: int = 3
     daily_token_budget: int = 2_000_000
     enable_live_search: bool = False
@@ -331,6 +339,8 @@ class GrokConfig:
             raise ConfigError("grok.max_tokens must be > 0")
         if self.timeout_s <= 0:
             raise ConfigError("grok.timeout_s must be > 0")
+        if self.decision_timeout_s < 0:
+            raise ConfigError("grok.decision_timeout_s must be >= 0")
         if self.max_tool_rounds < 0:
             raise ConfigError("grok.max_tool_rounds must be >= 0")
         if self.daily_token_budget < 0:
@@ -496,6 +506,32 @@ class Settings:
     web: WebConfig = field(default_factory=WebConfig)
 
     # -- validation --------------------------------------------------------
+    def model_request_budget_s(self) -> float:
+        """Return the worst-case time one model call may take in the HTTP layer.
+
+        A single model call is retried ``network.max_retries`` times; every
+        attempt may burn the full ``grok.timeout_s`` and every retry waits for
+        a back-off of up to ``network.backoff_max_s``.
+        """
+        attempts = self.network.max_retries + 1
+        return (
+            self.grok.timeout_s * attempts
+            + self.network.backoff_max_s * self.network.max_retries
+        )
+
+    @property
+    def decision_timeout_s(self) -> float:
+        """Return the hard timeout of one decision.
+
+        The decision layer has to wait at least as long as the HTTP layer may
+        need: a decision timeout that is shorter than the retry budget throws
+        away the retries that would have succeeded (and burns their tokens).
+        """
+        configured = self.grok.decision_timeout_s
+        if configured > 0:
+            return configured
+        return self.model_request_budget_s() + 10.0
+
     def validate(self) -> "Settings":
         if self.mode not in TRIGGER_MODES:
             raise ConfigError("mode must be one of: " + ", ".join(TRIGGER_MODES))
@@ -516,6 +552,14 @@ class Settings:
         if self.network.rate_limit_cooldown_max_s < self.network.rate_limit_cooldown_s:
             raise ConfigError(
                 "network.rate_limit_cooldown_max_s must be >= network.rate_limit_cooldown_s"
+            )
+        budget = self.model_request_budget_s()
+        if self.grok.decision_timeout_s > 0 and self.grok.decision_timeout_s < budget:
+            raise ConfigError(
+                "grok.decision_timeout_s must cover the HTTP retry budget "
+                f"({budget:.0f}s for {self.network.max_retries + 1} attempts of "
+                f"{self.grok.timeout_s:.0f}s): a shorter decision timeout throws "
+                "away retries that would have succeeded"
             )
         if self.market_data.poll_interval_s <= 0:
             raise ConfigError("market_data.poll_interval_s must be > 0")

@@ -619,11 +619,19 @@
         kv += "<div class='msg'><div class='role'>理由</div><pre>" + esc(decision.rationale) + "</pre></div>";
       }
 
+      if (d.error) {
+        kv += "<div class='msg'><div class='role'>降级原因</div><pre>" + esc(d.error) + "</pre></div>";
+      }
+
       if (d.risk) {
         kv += "<div class='verdict " + (d.risk.passed ? "ok" : "no") + "'>" +
           (d.risk.passed ? "风控通过" : "风控拒绝：" + esc((d.risk.rejected_reasons || []).join("；"))) + "</div>";
+      } else if (action === "DEGRADED") {
+        // A degraded decision never reaches the risk layer: the model did not
+        // return a usable proposal, so there was nothing to evaluate.
+        kv += "<div class='verdict no'>降级：没有产生可执行订单，风控未被咨询</div>";
       } else {
-        kv += "<div class='verdict idle'>未进入风控链路（该决策没有产生可执行订单）</div>";
+        kv += "<div class='verdict idle'>未产生可执行订单，风控未被咨询</div>";
       }
       if (d.orders && d.orders.length) {
         kv += "<div class='kv'>" + d.orders.map(function (o) {

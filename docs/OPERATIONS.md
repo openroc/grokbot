@@ -321,7 +321,7 @@ grokbot kill-switch toggle
 | 症状 | 检查 | 处理 |
 | --- | --- | --- |
 | `grok-api-key` 失败 | `XAI_API_KEY` 是否设置 | `export XAI_API_KEY=...` |
-| 每次都超时 | `grok.timeout_s` 是否太小、网络延迟 | 调大 `timeout_s`；查 `logs/grokbot.log` 的 `grok decision timed out` |
+| 每次都超时 | 决策超时 `grok.decision_timeout_s` 是否小于 HTTP 重试预算、单次请求 `grok.timeout_s` 是否太小、网络延迟 | 先看看板卡片的「降级原因」（那一列会写明是超时、限流还是 Schema 不符）；确认 `decision_timeout_s ≥ grok.timeout_s × (network.max_retries+1) + network.backoff_max_s × network.max_retries`，否则启动即报 `ConfigError`；查 `logs/grokbot.log` 的 `grok decision timed out` |
 | `token budget exhausted` | 每日 token 用量超 `grok.daily_token_budget` | 调大预算，或收紧 `triggers.max_evaluations_per_hour` |
 | 解析失败 | 模型返回了非 JSON | 看日志里的原始响应；确认 `response_format` 被服务端支持 |
 
@@ -381,6 +381,9 @@ grokbot kill-switch toggle
   曾经硬编码的 60 秒 = 每源每小时 60 次，而模型最多 900 秒才读一次摘要——多出来的请求
   纯属浪费，还把限流窗口越推越长。日志里 429 的时间戳间隔正好等于刷新间隔时，就是它。
 - 冷却期内决策会降级成 `DEGRADED`（不出单），冷却结束并成功一次后自动恢复。
+  这里说的是 **HTTP 429 的主机冷却**：请求在本地被拒 → 模型调用失败 → 该次决策降级为
+  `DEGRADED`。**止损后的标的冷却**（`risk.cooldown_after_stop_s`）机制不同：它在触发门控
+  里就返回「本轮不评估」，**根本不产生决策行**，既不计入 `degraded` 计数，也不会留下卡片。
 
 ### 7.6 新闻源读取超时（read timeout）
 

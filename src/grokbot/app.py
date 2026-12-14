@@ -45,7 +45,7 @@ from .audit import (
 from .clients.binance import BinanceClient
 from .config import Settings, resolve_proxy
 from .decision import DecisionEngine, DecisionOutcome, SnapshotBuilder
-from .errors import GrokBotError
+from .errors import GrokBotError, merge_reason
 from .execution.broker import Broker
 from .execution.engine import ExecutionEngine, ExecutionResult
 from .execution.live import LiveBroker
@@ -290,9 +290,14 @@ class TradingApp:
             self.decision_engine = DecisionEngine(
                 self.grok,
                 settings.risk,
-                timeout_s=settings.grok.timeout_s,
+                # The decision timeout covers the whole model call (including
+                # the HTTP retries); it must not be shorter than the retry
+                # budget, otherwise a retry that would have succeeded is
+                # thrown away (and its tokens are burned for nothing).
+                timeout_s=settings.decision_timeout_s,
                 tools=list(READ_ONLY_TOOLS),
                 tool_handlers=self._tool_handlers,
+                usage_sink=self._record_late_usage,
             )
         ensure_read_only(list(READ_ONLY_TOOLS))
 
@@ -314,6 +319,10 @@ class TradingApp:
         #: The most recent proposals, exposed to the model through the
         #: ``get_recent_decisions`` read-only tool.
         self._recent_decisions: deque[dict[str, Any]] = deque(maxlen=50)
+        #: Token counters (and the reason) of model calls that outlived the
+        #: decision timeout, keyed by decision id.  The bound keeps a stuck
+        #: decision (one that is never written) from piling up forever.
+        self._late_usage: dict[str, tuple[int, int, str]] = {}
         #: The (UTC) day the LLM token budget counters belong to.
         self._budget_day = datetime.now(timezone.utc).date()
         #: Whether the operator was already warned about the token budget.
@@ -964,6 +973,13 @@ class TradingApp:
             )
         decision = outcome.decision
         self._remember_decision(outcome)
+        # A model call that outlived the decision timeout may already have
+        # reported its tokens (and a more precise reason): use them instead of
+        # the zero counters of the timed-out round.
+        late = self._late_usage.pop(outcome.decision_id, None)
+        prompt_tokens = max(outcome.prompt_tokens, late[0] if late else 0)
+        completion_tokens = max(outcome.completion_tokens, late[1] if late else 0)
+        error = merge_reason(outcome.error, late[2] if late else "")
         try:
             self.audit.log_decision(
                 AIDecisionLog(
@@ -976,9 +992,10 @@ class TradingApp:
                     raw_response=json.dumps(decision.to_dict(), default=str) if decision else "",
                     action=decision.action.value if decision else "DEGRADED",
                     latency_s=outcome.latency_s,
-                    prompt_tokens=outcome.prompt_tokens,
-                    completion_tokens=outcome.completion_tokens,
+                    prompt_tokens=prompt_tokens,
+                    completion_tokens=completion_tokens,
                     trace_id=outcome.decision_id,
+                    error=error,
                 )
             )
             # The conversation itself is recorded verbatim, so the operator can
@@ -989,6 +1006,42 @@ class TradingApp:
         except Exception as exc:  # noqa: BLE001 - auditing must not break the loop
             logger.warning("could not audit decision: %s", exc)
         self._check_token_budget()
+
+    def _record_late_usage(
+        self,
+        decision_id: str,
+        prompt_tokens: int,
+        completion_tokens: int,
+        error: str = "",
+    ) -> None:
+        """Record the result of a model call that outlived the decision timeout.
+
+        The call keeps running after the decision layer gave up: it may still
+        spend tokens and it may still fail with a more precise reason than
+        "timeout".  Both are written back to the recorded decision, so the
+        token totals do not under-report the round and the operator sees why
+        the round actually failed.
+        """
+        usage = (
+            int(prompt_tokens or 0),
+            int(completion_tokens or 0),
+            str(error or ""),
+        )
+        self._late_usage[decision_id] = usage
+        # The pending map is bounded: a decision that is never written (the
+        # loop died between the call and the audit) must not pile up.
+        while len(self._late_usage) > 50:
+            self._late_usage.pop(next(iter(self._late_usage)))
+        try:
+            updated = self.audit.update_decision_usage(
+                decision_id, usage[0], usage[1], usage[2]
+            )
+        except Exception as exc:  # noqa: BLE001 - bookkeeping must not break the loop
+            logger.warning("could not record the late model usage: %s", exc)
+            return
+        if updated:
+            # The decision was written already, the correction is in place.
+            self._late_usage.pop(decision_id, None)
 
     def _check_token_budget(self) -> None:
         """Warn when the daily token budget runs low.

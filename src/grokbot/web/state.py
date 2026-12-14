@@ -283,6 +283,7 @@ def conversations_from_audit(
                 "symbol": str(row.get("symbol") or ""),
                 "model": str(row.get("model_name") or ""),
                 "action": str(row.get("action") or ""),
+                "error": str(row.get("error") or ""),
                 "latency_s": _number(row.get("latency_s")),
                 "prompt_tokens": int(row.get("prompt_tokens") or 0),
                 "completion_tokens": int(row.get("completion_tokens") or 0),

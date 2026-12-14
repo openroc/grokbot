@@ -23,13 +23,21 @@ from __future__ import annotations
 import threading
 import time
 import uuid
-from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
+from concurrent.futures import (
+    CancelledError,
+    ThreadPoolExecutor,
+    TimeoutError as FutureTimeout,
+)
 from dataclasses import dataclass, field
 from decimal import Decimal
 from typing import Any, Callable, Mapping, Sequence
 
 from .config import GrokConfig, RiskConfig
-from .errors import GrokBotError
+from .errors import (
+    LATE_FAILURE_REASON_PREFIX,
+    GrokBotError,
+    decision_timeout_reason,
+)
 from .features.indicators import compute_indicators
 from .llm.grok import DecisionRequest, DecisionResult, GrokClient
 from .llm.schema import Action as ModelAction
@@ -474,16 +482,30 @@ class DecisionEngine:
             | Mapping[str, Callable[[dict[str, Any]], Any]]
             | None
         ) = None,
+        usage_sink: Callable[[str, int, int, str], None] | None = None,
     ) -> None:
         self.client = client
         self.risk = risk
-        self.timeout_s = timeout_s if timeout_s is not None else client.config.timeout_s
+        if timeout_s is not None:
+            self.timeout_s = timeout_s
+        else:
+            # The decision timeout covers the *whole* call (including the HTTP
+            # retries), so it is a separate setting from the per-request
+            # timeout of the HTTP layer.
+            self.timeout_s = (
+                getattr(client.config, "decision_timeout_s", 0) or client.config.timeout_s
+            )
         self.news_provider = news_provider
         self.tools = tools
         #: Read-only tool handlers offered to the model.  Either a mapping or
         #: a factory that builds one per symbol (the handlers need to know
         #: which symbol the model is currently thinking about).
         self.tool_handlers = tool_handlers
+        #: Called with ``(decision_id, prompt_tokens, completion_tokens, error)``
+        #: when a model call that outlived the decision timeout finally
+        #: finishes.  It keeps the token accounting honest: the abandoned call
+        #: still spends tokens.
+        self.usage_sink = usage_sink
 
     # -- public API --------------------------------------------------------
     def decide(
@@ -497,6 +519,9 @@ class DecisionEngine:
         Never raises: every failure is reported as a degraded outcome.
         """
         started = time.monotonic()
+        # The id is created before the call: a call that outlives the decision
+        # timeout has to be reported under the same id.
+        decision_id = uuid.uuid4().hex
         news = [dict(item) for item in (snapshot.news or [])]
         handlers = self._resolve_handlers(symbol)
         request = DecisionRequest(
@@ -506,7 +531,7 @@ class DecisionEngine:
             tools=self.tools,
             handlers=handlers or None,
         )
-        result = self._call(request)
+        result = self._call(request, decision_id)
         outcome = DecisionOutcome(
             symbol=symbol,
             decision=result.decision,
@@ -515,7 +540,7 @@ class DecisionEngine:
             latency_s=result.latency_s or (time.monotonic() - started),
             prompt_tokens=result.prompt_tokens,
             completion_tokens=result.completion_tokens,
-            decision_id=uuid.uuid4().hex,
+            decision_id=decision_id,
             prompt_messages=list(result.prompt_messages),
             conversation=list(result.conversation),
             assistant_content=result.assistant_content,
@@ -549,7 +574,7 @@ class DecisionEngine:
                 return {}
         return self.tool_handlers
 
-    def _call(self, request: DecisionRequest) -> DecisionResult:
+    def _call(self, request: DecisionRequest, decision_id: str = "") -> DecisionResult:
         """Call the model with a hard timeout."""
         if self.timeout_s <= 0:
             return self.client.decide(request)
@@ -561,14 +586,45 @@ class DecisionEngine:
             except FutureTimeout:
                 future.cancel()
                 logger.warning("grok decision timed out after %.1fs", self.timeout_s)
+                # The call keeps running in the background: it may still spend
+                # tokens and it may still fail with a more precise reason.
+                self._watch_late_result(decision_id, future)
                 return DecisionResult(
                     decision=None,
                     raw={},
-                    error=f"timeout after {self.timeout_s:.0f}s",
+                    error=decision_timeout_reason(self.timeout_s),
                     degraded=True,
                 )
         finally:
             executor.shutdown(wait=False)
+
+    def _watch_late_result(self, decision_id: str, future: Any) -> None:
+        """Report the result of a model call that outlived the timeout."""
+        if self.usage_sink is None or not decision_id:
+            return
+        try:
+            future.add_done_callback(lambda fut: self._report_late_result(decision_id, fut))
+        except Exception as exc:  # noqa: BLE001 - reporting must never break the loop
+            logger.warning("could not watch the late model result: %s", exc)
+
+    def _report_late_result(self, decision_id: str, future: Any) -> None:
+        """Hand the late result of an abandoned call to the usage sink."""
+        sink = self.usage_sink
+        if sink is None:
+            return
+        try:
+            result = future.result()
+        except CancelledError:
+            return
+        except Exception as exc:  # noqa: BLE001 - reporting must never break the loop
+            sink(decision_id, 0, 0, f"{LATE_FAILURE_REASON_PREFIX}{exc}")
+            return
+        sink(
+            decision_id,
+            int(getattr(result, "prompt_tokens", 0) or 0),
+            int(getattr(result, "completion_tokens", 0) or 0),
+            str(getattr(result, "error", "") or ""),
+        )
 
     def _context(
         self, snapshot: MarketSnapshot, portfolio: Portfolio | None

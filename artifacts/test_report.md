@@ -1,6 +1,6 @@
 # grokbot verification report
 
-- Generated: `2026-12-14T05:19:58+00:00`
+- Generated: `2026-12-14T11:01:11+00:00`
 - Python: `3.11.15`
 - Platform: `Windows 10 (AMD64)`
 - Command: `python scripts/verify.py`
@@ -10,12 +10,12 @@
 | metric | value |
 | --- | --- |
 | exit code | 0 |
-| tests collected | 602 |
-| passed | 602 |
+| tests collected | 616 |
+| passed | 616 |
 | failed | 0 |
 | errors | 0 |
 | skipped | 0 |
-| duration | 44.582 s |
+| duration | 45.052 s |
 
 ### Test files
 
@@ -34,6 +34,7 @@
 | `tests/test_fix_adjust_sl_tp.py` | 25/25 passed | |
 | `tests/test_fix_confidence_percent.py` | 12/12 passed | |
 | `tests/test_fix_context_sizing.py` | 14/14 passed | |
+| `tests/test_fix_degraded_reporting.py` | 14/14 passed | |
 | `tests/test_fix_intel_feeds.py` | 39/39 passed | |
 | `tests/test_fix_intel_timeout.py` | 18/18 passed | |
 | `tests/test_fix_intel_triggers.py` | 11/11 passed | |
