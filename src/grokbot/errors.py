@@ -76,6 +76,10 @@ class ExecutionError(GrokBotError):
     """Order submission failed in a way the engine could not recover from."""
 
 
+class AuditDatabaseBusy(GrokBotError):
+    """The audit database is in use by another process."""
+
+
 __all__ = [
     "GrokBotError",
     "ConfigError",
@@ -90,4 +94,5 @@ __all__ = [
     "RiskViolation",
     "StaleDataError",
     "ExecutionError",
+    "AuditDatabaseBusy",
 ]

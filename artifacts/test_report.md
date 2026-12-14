@@ -1,6 +1,6 @@
 # grokbot verification report
 
-- Generated: `2026-12-14T03:09:58+00:00`
+- Generated: `2026-12-14T05:19:58+00:00`
 - Python: `3.11.15`
 - Platform: `Windows 10 (AMD64)`
 - Command: `python scripts/verify.py`
@@ -10,12 +10,12 @@
 | metric | value |
 | --- | --- |
 | exit code | 0 |
-| tests collected | 591 |
-| passed | 591 |
+| tests collected | 602 |
+| passed | 602 |
 | failed | 0 |
 | errors | 0 |
 | skipped | 0 |
-| duration | 31.226 s |
+| duration | 44.582 s |
 
 ### Test files
 
@@ -23,6 +23,7 @@
 | --- | --- | --- |
 | `tests/test_alerts.py` | 16/16 passed | |
 | `tests/test_app.py` | 11/11 passed | |
+| `tests/test_archive.py` | 9/9 passed | |
 | `tests/test_audit.py` | 10/10 passed | |
 | `tests/test_binance.py` | 11/11 passed | |
 | `tests/test_cli.py` | 11/11 passed | |
@@ -60,7 +61,7 @@
 | `tests/test_simulation.py` | 11/11 passed | |
 | `tests/test_strategy.py` | 10/10 passed | |
 | `tests/test_triggers.py` | 8/8 passed | |
-| `tests/test_web.py` | 50/50 passed | |
+| `tests/test_web.py` | 52/52 passed | |
 
 No failing tests.
 

@@ -86,6 +86,22 @@ The page is served on <http://127.0.0.1:8787/> by default. When it runs next
 to the bot, the positions it shows are the **live** ones; the standalone
 command reconstructs them from the order log and labels them as such.
 
+### Starting with a clean history (`--new`)
+
+The dashboard shows everything that was ever recorded, so a new run would
+still display the decisions, conversations and orders of the previous one.
+Add `--new` to archive that history and start empty:
+
+```bash
+grokbot paper --web --new   # archive the old session, then run the bot and the dashboard
+grokbot web --new           # archive the old session, then serve the (now empty) dashboard
+```
+
+The archive is a standalone SQLite copy of the audit database, written to
+`data/archive/audit-<timestamp>.sqlite`; only after it has been written and
+verified is the live database emptied. Archiving a database that another
+grokbot instance still holds open is refused.
+
 See [`docs/WEB_DASHBOARD.md`](docs/WEB_DASHBOARD.md).
 
 ---
@@ -139,6 +155,7 @@ See [`docs/CONFIGURATION.md`](docs/CONFIGURATION.md) for the full reference.
 ```
 src/grokbot/
 ├── app.py              # TradingApp: assembles every component and drives the trading loop
+├── archive.py          # archives the audit database so a new session starts with a clean history
 ├── cli.py              # the `grokbot` command line interface
 ├── config.py           # YAML + environment variable configuration model, validated on load
 ├── decision.py         # snapshot building → Grok proposal → deterministic screening
@@ -267,8 +284,8 @@ market poll → trigger gate → Grok proposal → deterministic screen → risk
 | `grokbot simulate --scenario S --seed N --steps N` | Reproducible synthetic simulation |
 | `grokbot backtest --db <sqlite>` | Replay recorded market data |
 | `grokbot replay [--decisions f.json] [--db f.sqlite]` | Replay **recorded model decisions**, consuming no tokens |
-| `grokbot paper --duration 300 [--web]` | Paper trading against live market data (optionally with the local web dashboard) |
-| `grokbot web [--host H] [--port P] [--duration N]` | Serve the local web dashboard (read-only) from the audit database |
+| `grokbot paper --duration 300 [--web] [--new]` | Paper trading against live market data (optionally with the local web dashboard); `--new` archives the previous session first |
+| `grokbot web [--host H] [--port P] [--duration N] [--new]` | Serve the local web dashboard (read-only) from the audit database; `--new` archives the previous session first |
 | `grokbot live --yes --duration 3600 [--web]` | Live trading (real money) |
 | `grokbot alerts-test [--severity warning]` | Send a test alert |
 | `grokbot kill-switch {status\|engage\|release\|toggle}` | Inspect / engage / release the emergency stop |

@@ -14,6 +14,10 @@ Commands
 ``web``           serve the local web dashboard (read-only) from the audit database
 ``alerts-test``   send a test alert through the configured channels
 ``kill-switch``   engage / release / show the kill switch
+
+``paper``, ``live`` and ``web`` accept ``--new``: the recorded decisions,
+conversations and orders are archived and the new run starts with an empty
+history.
 """
 from __future__ import annotations
 
@@ -47,6 +51,21 @@ def _settings(args: argparse.Namespace) -> Settings:
     if getattr(args, "symbols", None):
         settings.symbols = [symbol.strip().upper() for symbol in args.symbols.split(",") if symbol.strip()]
     return settings.validate()
+
+
+def _archive_previous_session(settings: Settings, enabled: bool) -> None:
+    """Archive the recorded history so that the new session starts empty.
+
+    The archive is a standalone copy of the audit database; the database the
+    bot is about to use is emptied afterwards, so the dashboard of the new
+    run does not show the interactions of the previous one.
+    """
+    if not enabled:
+        return
+    from .archive import archive_audit_database
+
+    result = archive_audit_database(settings.monitoring.audit_db_path)
+    print(f"grokbot: {result.summary()}", file=sys.stderr)
 
 
 def _session(settings: Settings):
@@ -383,6 +402,8 @@ def cmd_web(args: argparse.Namespace) -> int:
     if args.port:
         web.port = int(args.port)
 
+    _archive_previous_session(settings, getattr(args, "new", False))
+
     audit = AuditStore(settings.monitoring.audit_db_path, read_only=True)
     client = BinanceClient(settings.network.exchange_host, _session(settings))
     state = AuditDashboardState(
@@ -427,6 +448,7 @@ def cmd_paper(args: argparse.Namespace) -> int:
     settings.mode = "paper"
     if args.web:
         settings.web.enabled = True
+    _archive_previous_session(settings, getattr(args, "new", False))
     app = build_app(settings)
     status = app.run(duration_s=args.duration, max_iterations=args.iterations)
     _print_json(status.__dict__)
@@ -447,6 +469,7 @@ def cmd_live(args: argparse.Namespace) -> int:
             file=sys.stderr,
         )
         return 3
+    _archive_previous_session(settings, getattr(args, "new", False))
     app = build_app(settings)
     status = app.run(duration_s=args.duration, max_iterations=args.iterations)
     _print_json(status.__dict__)
@@ -583,6 +606,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_paper.add_argument("--duration", type=float, default=300.0)
     p_paper.add_argument("--iterations", type=int)
     p_paper.add_argument("--web", action="store_true", help="serve the local web dashboard")
+    p_paper.add_argument(
+        "--new",
+        action="store_true",
+        help="archive the previous decisions, conversations and orders and start with an empty history",
+    )
     p_paper.set_defaults(func=cmd_paper)
 
     p_live = sub.add_parser("live", help="live trade (real money)")
@@ -590,12 +618,22 @@ def build_parser() -> argparse.ArgumentParser:
     p_live.add_argument("--iterations", type=int)
     p_live.add_argument("--yes", action="store_true", help="confirm live trading")
     p_live.add_argument("--web", action="store_true", help="serve the local web dashboard")
+    p_live.add_argument(
+        "--new",
+        action="store_true",
+        help="archive the previous decisions, conversations and orders and start with an empty history",
+    )
     p_live.set_defaults(func=cmd_live)
 
     p_web = sub.add_parser("web", help="serve the local web dashboard from the audit database")
     p_web.add_argument("--host", help="interface to bind (default: 127.0.0.1)")
     p_web.add_argument("--port", type=int, help="TCP port (default: 8787)")
     p_web.add_argument("--duration", type=float, default=0.0, help="stop after N seconds (0 = run until Ctrl+C)")
+    p_web.add_argument(
+        "--new",
+        action="store_true",
+        help="archive the previous decisions, conversations and orders and start with an empty history",
+    )
     p_web.set_defaults(func=cmd_web)
 
     p_alerts = sub.add_parser("alerts-test", help="send a test alert")

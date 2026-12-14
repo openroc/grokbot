@@ -215,7 +215,7 @@ pip install "grokbot[proxy]"
 | `error_window_s` | `300.0` | 错误窗口长度 |
 | `alert_webhook` | `null` | 通用错误告警 webhook |
 | `heartbeat_interval_s` | `30.0` | 心跳间隔 |
-| `audit_db_path` | `data/audit.sqlite` | 审计库路径 |
+| `audit_db_path` | `data/audit.sqlite` | 审计库路径（`--new` 归档时的原库，归档副本写到同级 `archive/`） |
 | `kill_switch_path` | `data/kill_switch.json` | kill switch 文件路径 |
 
 ---

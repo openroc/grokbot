@@ -641,6 +641,93 @@ def test_the_short_unit_conversion_uses_the_expected_values(server: WebDashboard
     ]
 
 
+@pytest.mark.skipif(shutil.which("node") is None, reason="node is not installed")
+def test_the_anchored_scroll_position_keeps_the_same_card_in_view(server: WebDashboard, tmp_path):
+    """The real anchor helpers of the page are executed with a stubbed DOM."""
+    with urllib.request.urlopen(server.url, timeout=10) as response:
+        body = response.read().decode("utf-8")
+    capture = _extract_function(body, "captureAnchor")
+    restore = _extract_function(body, "restoreAnchor")
+    anchored = _extract_function(body, "anchoredScrollTop")
+    script = tmp_path / "anchor_check.js"
+    script.write_text(
+        capture + "\n" + restore + "\n" + anchored + "\n"
+        + """
+function card(key, top, bottom) {
+  return { getAttribute: (name) => (name === 'data-key' ? key : null),
+           getBoundingClientRect: () => ({ top: top, bottom: bottom }) };
+}
+function box(cards, top) {
+  return { scrollTop: 0,
+           getBoundingClientRect: () => ({ top: top, bottom: top + 600 }),
+           querySelectorAll: () => cards };
+}
+const out = [];
+// The panel starts 100px below the top of the window.  The first card is
+// above the view, the second one straddles the top edge of the panel: it is
+// the anchor, 70px below the top edge.
+const cards = [card('a', -300, -240), card('b', 170, 270), card('c', 310, 410)];
+const b = box(cards, 100);
+b.scrollTop = 300;
+const anchor = captureAnchor(b);
+out.push({ step: 'capture', key: anchor.key, offset: anchor.offset, scrollTop: anchor.scrollTop });
+// The list is rebuilt: the same cards sit 120px lower now.  With a scrollTop
+// of zero the anchored card is drawn 490px down inside the content.
+const moved = [card('a', 120, 180), card('b', 590, 690), card('c', 730, 830)];
+const b2 = box(moved, 100);
+b2.scrollTop = 0;
+restoreAnchor(b2, anchor);
+out.push({ step: 'restore', scrollTop: b2.scrollTop });
+// The anchored card is gone (the filter changed): the raw position is the
+// best guess that is left.
+const b3 = box([card('z', 100, 150)], 100);
+b3.scrollTop = 0;
+restoreAnchor(b3, anchor);
+out.push({ step: 'fallback', scrollTop: b3.scrollTop });
+out.push({ step: 'clamp', value: anchoredScrollTop(10, 400) });
+console.log(JSON.stringify(out));
+""",
+        encoding="utf-8",
+    )
+    result = subprocess.run(
+        [str(shutil.which("node")), str(script)],
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert result.returncode == 0, result.stderr
+    steps = {item["step"]: item for item in json.loads(result.stdout.strip())}
+    # The anchor is the card that is still visible, not the one above it.
+    assert steps["capture"]["key"] == "b"
+    assert steps["capture"]["offset"] == 70
+    # The card was 120px lower after the rebuild: 490 - 70 = 420.
+    assert steps["restore"]["scrollTop"] == 420
+    # The anchored card disappeared: the previous raw position is kept.
+    assert steps["fallback"]["scrollTop"] == 300
+    # A position above the top of the content is clamped to zero.
+    assert steps["clamp"]["value"] == 0
+
+
+def test_the_feed_does_not_scroll_the_panel_when_a_card_is_opened(server: WebDashboard):
+    """The panel must not scroll on its own: no native anchor, no bare focus."""
+    with urllib.request.urlopen(server.url, timeout=10) as response:
+        body = response.read().decode("utf-8")
+    # The browser scroll anchoring is switched off, the script owns the position.
+    assert "overflow-anchor: none" in body
+    # The focus must not scroll the header into view.
+    assert "focus({ preventScroll: true })" in body
+    # The position is restored from the anchored card, not from a raw offset.
+    assert "captureAnchor(box)" in body
+    assert "restoreAnchor(box, anchor)" in body
+    # A click records the position and puts it back if the browser moved it.
+    assert "scrollBeforeClick" in body
+    assert "if (previous !== null && box.scrollTop !== previous)" in body
+    # The native focus on mousedown is suppressed, and the header is focused
+    # by hand after the toggle.
+    assert "event.preventDefault()" in body
+    assert "focusWithoutScroll(head)" in body
+
+
 def test_the_payload_is_json_serialisable(server: WebDashboard):
     for route in ("api/status", "api/candles?symbol=BTCUSDT", "api/markers?symbol=BTCUSDT", "api/conversations", "api/events", "api/config"):
         status, payload = _get(f"{server.url}{route}")

@@ -250,6 +250,34 @@ grokbot web                # 独立查看审计库（机器人不用在跑）
 
 默认地址 <http://127.0.0.1:8787/>。详见 [本地 Web 看板](WEB_DASHBOARD.md)。
 
+### 5.5 用 `--new` 开一场干净的会话
+
+看板展示的是审计库里**累计**的记录，新一次运行默认会看到上一轮的决策、
+对话和订单。想让新一轮从空白开始，给命令加上 `--new`：
+
+```bash
+grokbot paper --web --new   # 先归档上一场会话，再跑机器人 + 看板
+grokbot web --new           # 只归档，然后开一个（空的）看板
+```
+
+行为说明：
+
+| 项 | 说明 |
+| --- | --- |
+| 归档位置 | `data/archive/audit-<YYYYmmdd-HHMMSS>.sqlite`（审计库同级 `archive/` 目录） |
+| 归档内容 | 用 `VACUUM INTO` 生成的独立 SQLite 副本，包含 WAL 里已提交的数据 |
+| 清空时机 | 先写归档、再逐表核对行数，**核对一致后**才清空在线库 |
+| 清空范围 | `decisions`、`model_messages`、`risk_evaluations`、`orders`、`system_events` |
+| 占用保护 | 库仍被另一个 grokbot 进程占用时**拒绝归档**并报错，请先停掉旧实例 |
+| 同秒归档 | 文件名冲突时自动追加 `-1`、`-2`，不会互相覆盖 |
+
+归档失败（例如磁盘写满、库被占用）时，**在线库保持原样**，不会丢历史。
+杀掉旧实例后再跑一次 `--new` 即可。
+
+> **占用判定包含只读看板。** `grokbot web` 也会一直打开审计库，所以只开着一个
+> 独立看板时同样会被拒绝（退出码 1，报错 `the audit database ... is in use by another
+> process`）。先把看板进程停掉再执行 `--new`。
+
 ---
 
 ## 6. 紧急停止

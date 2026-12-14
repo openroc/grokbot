@@ -1042,3 +1042,102 @@ Canvas 手绘而不是引第三方图表库同理——`requirements` 不变，�
 - 遗留：独立模式没有组合数据源，净值/可用显示 `–`；独立模式也不显示保护性止损止盈
   （那属于运行中进程的 `_protective` 状态）。
 - 未做（不在本轮范围）：看板不提供任何写操作，也不做历史回放；K 线只画单一周期。
+
+---
+
+## 本轮追加：`--new` 归档上一场会话（2026-12-14）
+
+- 需求：每次 `grokbot paper --web` 都希望从空白开始——上一轮与模型的买卖记录要**归档**，
+  新开的看板里不应再有遗留的交互记录。
+- 实现：新增 `src/grokbot/archive.py`，提供 `archive_audit_database(path, *, archive_dir=None, now=None)`；
+  `paper` / `live` / `web` 三个子命令新增 `--new` 开关，在创建 `AuditStore` **之前**调用
+  （`cli.py` 的 `_archive_previous_session()`），因此归档发生在写入之前，新库一定是空的。
+- 归档语义（`src/grokbot/archive.py`）：
+  1. 占用探测：Windows 上用 `CreateFileW` 以「不共享」方式独占打开数据库文件，
+     失败即判定「还有别的进程开着它」；再叠加一次 `BEGIN IMMEDIATE` 写锁探测兜底
+     （覆盖 POSIX 与正在写事务的场景）。命中即抛 `AuditDatabaseBusy`，**拒绝归档**。
+  2. 写归档：用 `VACUUM INTO` 生成独立 SQLite 副本。`VACUUM INTO` 读到的是数据库的
+     逻辑快照，**包含 WAL 中已提交但尚未回写主库的数据**，副本可独立打开。
+  3. 校验：重新打开归档文件，逐表核对行数与源库一致；不一致则报错，**源库保持不动**。
+  4. 清空：核对通过后在一个 `BEGIN IMMEDIATE` 事务里清空
+     `model_messages`、`risk_evaluations`、`orders`、`decisions`、`system_events`，
+     随后 `VACUUM` 回收空间。清空的是**行**而不是替换文件，因此不影响其他进程对同一
+     库文件的正常读写语义，也不会在 Windows 上撞到「文件被占用无法改名/删除」。
+- 清空范围的选择：五张表一起清，避免出现「有决策但没有风控裁决」「有订单但没有对话」
+  这类半截状态——看板的对话卡片、买卖点标记、Token 合计都直接读这些表。
+- 归档文件命名：`data/archive/audit-<YYYYmmdd-HHMMSS>.sqlite`（审计库同级的 `archive/` 目录）；
+  同一秒内重复归档自动追加 `-1`、`-2`，不会互相覆盖。
+- 边界与保护：
+  - 审计库不存在 → 不报错、不产生归档文件，直接开新会话；
+  - 审计库已空 → 不产生归档文件（避免每次启动都堆一个空文件）；
+  - 归档失败（磁盘写满、库被占用、行数对不上）→ 抛 `GrokBotError`，**在线库一行不删**；
+  - 归档提示打到 stderr，不污染 `paper` / `live` 结束时输出的 JSON；
+  - **占用判定包含只读看板**：`grokbot web` 也会一直打开审计库，因此只开着独立看板时
+    同样拒绝归档（先停看板再 `--new`）。
+- 现场验证（对真实运行中的实例）：
+  - 运行中的实例持有 `data/audit.sqlite` 时执行 `paper --web --new` → 退出码 1，
+    报 `the audit database data\audit.sqlite is in use by another process; stop the running
+    grokbot instance before archiving it`；审计库行数前后不变
+    （decisions 184 / model_messages 98 / orders 27 / risk_evaluations 34）；
+  - 临时库上跑通完整流程：`web --new` 退出码 0，归档文件
+    `archive/audit-20261214-115038.sqlite` 保留 decisions 1 / orders 1 / model_messages 1，
+    在线库五张表计数全部归零。
+- 新增回归用例（`tests/test_archive.py`，9 条）：归档副本保留旧记录且在线库计数归零、
+  库不存在时是空操作、库已空时不产生归档文件、库被占用时拒绝且不改动数据、
+  归档名带时间戳、同秒归档不互相覆盖、三个子命令都接受 `--new`、
+  端到端 `grokbot web --new` 后 `/api/conversations` 的 `decisions` 为空、
+  `token_totals.total_tokens` 为 0、`/api/markers` 不再有买卖点而归档里旧决策仍在，
+  以及 **`grokbot paper --new` 在机器人启动前就清空了历史**（伪造 `build_app`，
+  断言机器人看到的库一开始就是空的、归档里旧决策还在）。
+- 遗留：归档只清审计库，不动 `data/kill_switch.json`、日志与行情录制库；
+  组合状态本来就是进程内内存态，每次运行都从 `risk.bankroll` 重新开始，无需额外清理。
+- 遗留：归档只清审计库，不动 `data/kill_switch.json`、日志与行情录制库；
+  组合状态本来就是进程内内存态，每次运行都从 `risk.bankroll` 重新开始，无需额外清理。
+
+---
+
+## 本轮追加：对话面板的阅读位置（2026-12-14）
+
+- 现象：点开「与模型的对话」里某张卡片的 head 后，右侧面板自己滚动，正在读的内容被顶走。
+- 定位（浏览器 DOM 取证，非目视）：把 `feed.scrollTop` 设为 400、等一次轮询（4s）后
+  `scrollTop` **变回 0**，而 `document.activeElement` 始终是 `card-head`。
+  根因在 `renderFeed()` 末尾的 `restoreFocus()`：它用普通 `head.focus()` 恢复焦点，
+  浏览器随即把被聚焦的卡片头 **scrollIntoView**，面板被拉回顶部。
+- 修复（`src/grokbot/web/static/index.html`）：
+  1. `focus()` 改为 `focus({ preventScroll: true })`（`focusWithoutScroll()`，老浏览器回退后
+     由调用方再恢复位置）。
+  2. 位置**不再用裸 `scrollTop`**：面板每 3 秒整体重建，且新决策是**前插**的，
+     同样的像素会落到不同的文字上。改为记录**锚点卡片**（视口顶部那张可见卡的
+     `data-key`）加上它到面板顶部的偏移，重建后按锚点复位
+     （`captureAnchor()` / `restoreAnchor()` / 纯函数 `anchoredScrollTop()`）。
+  3. 关闭浏览器原生 scroll anchoring（`.feed { overflow-anchor: none }`），
+     避免浏览器与脚本各挪一次。
+  4. 点击卡片头时在 `mousedown` 阶段记下位置并 `preventDefault()` 抑制原生聚焦滚动，
+     `click` 里展开后再把位置放回，展开/收起不会「先跳后弹回」。
+- 为什么不用像素：`audit.py` 的对话按时间**倒序**返回，最新决策排在最前，
+  任何一次刷新都会把下面所有卡片整体下移；只有锚点能保证「同一段文字还在原处」。
+- 复位顺序：重建 → 复位锚点 → 恢复焦点（不滚动）→ 再复位一次锚点（幂等），
+  覆盖「聚焦仍造成位移」的情况。
+- 回归用例（`tests/test_web.py`，新增 2 条）：
+  - 一条**直接执行页面里的 `captureAnchor()` / `restoreAnchor()` / `anchoredScrollTop()`**
+    （node 运行，node 缺失则跳过）：锚点必须命中视口顶部那张**可见**卡（不是上方那张）、
+    重建后卡片整体下移 120px 时恢复出 `490-70=420`、锚点卡片消失时回退到原 `scrollTop`、
+    越界位置钳到 0；
+  - 一条守护关键约定：页面必须带 `overflow-anchor: none`、
+    `focus({ preventScroll: true })`、`captureAnchor/restoreAnchor` 与点击位置还原。
+- 现场实测（内置浏览器，真实运行中的看板）：
+  - `scrollTop=400`、锚点 `d03b99…`（偏移 -390）；4.5s 跨过一次以上轮询后
+    `scrollTop` 仍为 400，锚点 key 与偏移逐项一致；
+  - 点击视口中部卡片头：`scrollTop` 1653 → 1653 不变，卡片确实展开（展开数 1→2），
+    焦点落在 `card-head`；
+  - 点击被面板下边缘切掉约 90% 的卡片头（只剩 10px 可见）：`scrollTop` 1375 → 1375 → 1375。
+- 遗留：筛选条件变化导致锚点卡片不存在时回退到原始 `scrollTop`（尽力而为）；
+  面板位置不跨会话记忆（刷新页面回到顶部）。
+- 补充取证（收起视口之外的卡片）：两张卡片都展开、`scrollTop=1865` 时收起上面那张，
+  内容变短后浏览器把 `scrollTop` 夹到新的上限 1844；下一次轮询后仍是 1844，
+  锚点卡片与偏移逐项一致 —— 没有二次漂移。若收起后内容比面板还短
+  （实测 `scrollHeight` 2256 → 603 = 面板高度），`scrollTop` 只能是 0，
+  这时面板无处可滚，不是脚本挪走了位置。
+- 补充加固：点击处理里 `scrollBeforeClick` 改为**任何一次点击都清空**，
+  避免「按在卡片头之外松手」留下残值；用例同时守护 `mousedown` 的 `event.preventDefault()`
+  与 `click` 里的 `focusWithoutScroll(head)`。
