@@ -154,6 +154,11 @@ def markers_from_orders(orders: list[dict[str, Any]]) -> list[dict[str, Any]]:
                 "client_order_id": str(order.get("client_order_id") or ""),
                 "symbol": str(order.get("symbol") or ""),
                 "decision_id": str(order.get("decision_id") or ""),
+                # Which strategy placed the order (``grok``, ``protective``,
+                # ``risk_stop``) and why - so the chart can tell a model entry
+                # from a stop loss.
+                "strategy": str(order.get("strategy") or ""),
+                "reason": str(order.get("reason") or ""),
             }
         )
     markers.sort(key=lambda item: item["t"])

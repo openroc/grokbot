@@ -455,9 +455,12 @@
       var m = row.marker;
       var candle = candles[row.index];
       var buySide = m.side === "BUY";
+      // A protective exit (stop loss / take profit) is not a model entry: it
+      // gets its own colour so the chart shows who closed the position.
+      var forced = m.strategy === "protective" || m.strategy === "risk_stop";
       var y = buySide ? yOf(candle.l) + 10 + (buy++ % 3) * 11 : yOf(candle.h) - 10 - (sell++ % 3) * 11;
-      ctx.fillStyle = buySide ? "#26a69a" : "#ef5350";
-      ctx.strokeStyle = "#0e1116";
+      ctx.fillStyle = forced ? "#f0883e" : (buySide ? "#26a69a" : "#ef5350");
+      ctx.strokeStyle = forced ? "#f5f0e6" : "#0e1116";
       ctx.beginPath();
       if (buySide) {
         ctx.moveTo(row.x, y - 7); ctx.lineTo(row.x - 5, y + 2); ctx.lineTo(row.x + 5, y + 2);
@@ -506,9 +509,13 @@
     // legend
     var buys = drawn.filter(function (m) { return m.side === "BUY"; }).length;
     var sells = drawn.length - buys;
+    var forced = drawn.filter(function (m) {
+      return m.strategy === "protective" || m.strategy === "risk_stop";
+    }).length;
     $("legend").innerHTML =
       "<span><span class='chip' style='background:#26a69a'></span>涨</span>" +
       "<span><span class='chip' style='background:#ef5350'></span>跌</span>" +
+      (forced ? "<span><span class='chip' style='background:#f0883e'></span>风控平仓 <b>" + forced + "</b></span>" : "") +
       "<span>最新 <b>" + price(last.c) + "</b></span>" +
       "<span>成交点 <b>" + drawn.length + "</b>（买 " + buys + " / 卖 " + sells + "）</span>" +
       (view.outsideMarkers ? "<span>窗口外 <b>" + view.outsideMarkers + "</b> 个未画</span>" : "") +

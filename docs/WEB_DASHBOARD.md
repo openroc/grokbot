@@ -132,6 +132,7 @@ grokbot web --new             # 归档上一场会话，然后开一个空看板
 | --- | --- | --- |
 | K 线 | `BinanceClient.get_klines` | 走 `network.proxy`；结果缓存 `web.cache_ttl_s` 秒 |
 | 买卖点 | 审计库 `orders` 表 | **只取 `filled_qty > 0` 且方向为 BUY/SELL** 的记录 |
+| 平仓来源 | 审计库 `orders.strategy` | `grok`＝模型开的单；`protective`＝止损/止盈；`risk_stop`＝组合级止损 |
 | 持仓（跟随模式） | 进程内 `TradingApp.portfolio.positions` | 真实持仓，带止损/止盈 |
 | 持仓（独立模式） | 审计库 `orders` 表 | 由成交流水推导 |
 | 对话 | 审计库 `model_messages` 表 | 真实的 system/user/assistant 原文 |
@@ -159,6 +160,24 @@ grokbot web --new             # 归档上一场会话，然后开一个空看板
 `orders` 表里也有被风控拒绝、超时未成交、只部分成交的记录。
 只有 `filled_qty > 0` 的记录真正动过仓位，把没成交的订单画到 K 线上
 会让人误判交易点。因此看板只画真实成交。
+
+### 风控平仓也是成交点（橙色）
+
+止损、止盈和组合级止损是**没有模型决策**的平仓：它们不来自任何一次对话，
+所以 `decision_id` 为空。但它们同样动过仓位，因此照样写进 `orders` 表，
+并用 `strategy` 标出是谁平的仓：
+
+| `orders.strategy` | 含义 | `orders.reason` |
+| --- | --- | --- |
+| `grok` | 模型提议后下的单 | 模型的 rationale |
+| `protective` | 止损 / 止盈平仓 | `stop loss hit at …` / `take profit hit at …` |
+| `risk_stop` | 组合级止损（`risk.stop_loss_pct`） | `stop loss: unrealised P&L … exceeds …` |
+
+看板上这类平仓用**橙色**标点画出（模型开的单仍是绿涨 / 红跌），
+图例会多出一项「风控平仓 N」。
+
+> 这一条同时修好了独立模式的持仓推导：由 `orders` 推导的持仓以前
+> 看不到平仓记录，会一直保留早已平掉的仓位。
 
 ### 窗口外的成交为什么不画
 

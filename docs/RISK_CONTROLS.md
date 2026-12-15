@@ -245,6 +245,17 @@ self._protective[symbol] = {"stop_loss": ..., "take_profit": ...}
 另外还有一层系统级止损：`risk.stop_loss_pct`（默认 2%）按持仓浮动盈亏触发，
 不依赖模型是否给了止损价位。
 
+**平仓留痕**：保护性平仓没有模型决策，所以它的 `decision_id` 为空，
+但它照样写进审计库的 `orders` 表，并用两列标出「谁平的仓、为什么平」：
+
+| `orders.strategy` | 含义 | `orders.reason` |
+| --- | --- | --- |
+| `protective` | 止损 / 止盈 | `stop loss hit at … (level …)` / `take profit hit at … (level …)` |
+| `risk_stop` | 组合级浮亏强平 | `stop loss: unrealised P&L … exceeds …` |
+
+被风控挡下的平仓也会留痕（状态 `BLOCKED`，原因里带上拦下它的规则名），
+所以「平仓被拒绝」在审计里看得见，而不是只留在日志里。
+
 > **注意实现范围**：`RiskManager.stop_loss_signals()`（系统级按浮动亏损强平）
 > 目前只在**回测链路**（`simulation/backtest.py`）中被调用。
 > 在线 `paper` / `live` 链路当前依赖的是上面那层「模型保护价位」触发。

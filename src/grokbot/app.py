@@ -811,6 +811,7 @@ class TradingApp:
             )
             result = self.engine.execute(signal, book=book)
             results.append(result)
+            self._audit_protective_exit(result, reason, strategy)
             self._after_protective_exit(symbol, result, reason, stopped)
 
         # Drop protective levels of symbols that are no longer held.
@@ -819,6 +820,63 @@ class TradingApp:
             if position is None or position.size == 0:
                 self._protective.pop(symbol, None)
         return results
+
+    def _audit_protective_exit(
+        self, result: ExecutionResult, reason: str, strategy: str
+    ) -> None:
+        """Record a protective exit in the order log.
+
+        A protective exit is *not* a model decision, so it has no
+        ``decision_id``.  It is written to the order log nevertheless: without
+        it a stop loss is invisible in the audit, the dashboard cannot draw
+        the exit point and the position it reconstructs from the orders keeps
+        a lot that was closed long ago.
+
+        The ``strategy`` column tells who closed the position (``protective``
+        for a stop loss / take profit, ``risk_stop`` for the portfolio level
+        stop) and ``reason`` says which level was hit.  A blocked attempt is
+        recorded as well (with the rule that stopped it), so the audit shows
+        that the exit was *tried* and refused.
+
+        The risk verdict of the exit is **not** written to ``risk_evaluations``:
+        that table is keyed by the decision id, and a protective exit has none.
+        The verdict lives in the order row itself.
+        """
+        order = result.order
+        if order is None:
+            # The order was never built (the risk layer refused it before the
+            # order existed): there is no order to record.
+            return
+        filled = float(result.filled_size)
+        if result.ack is not None:
+            status = result.ack.status.value
+        elif not result.ok:
+            status = "BLOCKED"
+        else:
+            status = "FILLED" if filled > 0 else "UNKNOWN"
+        detail = reason
+        if not result.ok:
+            detail = f"{reason}; blocked ({result.rule or 'unknown'}): {result.reason}"
+        try:
+            self.audit.log_order(
+                OrderRecord(
+                    client_order_id=order.client_order_id,
+                    exchange_order_id=result.ack.exchange_order_id if result.ack else "",
+                    symbol=order.token_id,
+                    side=order.side.value,
+                    order_type=order.order_type.value,
+                    qty=float(order.size),
+                    price=float(order.price),
+                    status=status,
+                    filled_qty=filled,
+                    avg_fill_price=float(result.ack.avg_price) if result.ack else 0.0,
+                    decision_id="",
+                    strategy=strategy,
+                    reason=detail,
+                )
+            )
+        except Exception as exc:  # noqa: BLE001 - auditing must not break the loop
+            logger.warning("could not audit protective exit: %s", exc)
 
     def _after_protective_exit(
         self, symbol: str, result: ExecutionResult, reason: str, stopped: bool
@@ -1122,6 +1180,7 @@ class TradingApp:
                 )
             )
             if order is not None:
+                signal = outcome.signal
                 self.audit.log_order(
                     OrderRecord(
                         client_order_id=order.client_order_id,
@@ -1135,6 +1194,10 @@ class TradingApp:
                         filled_qty=float(result.filled_size),
                         avg_fill_price=float(result.ack.avg_price) if result.ack else 0.0,
                         decision_id=outcome.decision_id,
+                        # The order came from the model, so the strategy is the
+                        # one of the signal (``grok``).
+                        strategy=str(getattr(signal, "strategy", "") or "grok"),
+                        reason=str(getattr(signal, "reason", "") or ""),
                     )
                 )
         except Exception as exc:  # noqa: BLE001 - auditing must not break the loop

@@ -103,6 +103,7 @@ python -m pytest --cov=grokbot --cov-report=term-missing
 | `tests/test_fix_intel_timeout.py` | 新闻抓取的超时/重试/并发（出厂不重试：卡住的源只付一次超时；重试开启时超时重试一次后放弃、429 不重试、四个源并发只付一个超时、并发结果与串行一致、单个源失败不带崩整批、一个会话被多线程共用时计数不丢） |
 | `tests/test_fix_adjust_sl_tp.py` | `ADJUST_SL_TP` 的映射与筛查（有持仓才可调、只能在正确一侧、只能收紧、`null` = 保持不变、不是订单因而 `is_actionable` 为假、执行引擎拒绝、主循环写回保护价位且未提及的价位保持原值、空仓不生效、上下文里带当前保护位） |
 | `tests/test_fix_degraded_reporting.py` | 降级的可观测性（决策超时与 HTTP 重试预算分层：预算推导、显式超时、显式值小于 HTTP 预算即 `ConfigError`、引擎优先用决策超时；`decisions.error` 落库与旧库 `ALTER TABLE` 迁移；超时后晚到的调用经 `usage_sink` 回写真实 token 与更具体的原因，占位原因让位给具体原因、含糊原因不覆盖具体原因；看板 payload 带 `error`；前端文案区分 HOLD 与 DEGRADED） |
+| `tests/test_fix_protective_audit.py` | 保护性平仓的审计（止损 / 止盈 / 组合级止损都写进 `orders` 表，`strategy` 区分 `protective` 与 `risk_stop`、`reason` 记录触发的价位，被风控挡下的平仓留痕为 `BLOCKED`；模型单记 `strategy=grok`；看板画出离场点；由成交流水推导的持仓不再保留已平仓位；旧库 `ALTER TABLE` 迁移不丢行） |
 
 ### 关键测试点
 

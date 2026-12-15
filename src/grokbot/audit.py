@@ -101,7 +101,13 @@ CREATE TABLE IF NOT EXISTS orders (
     avg_fill_price REAL NOT NULL,
     pnl REAL NOT NULL,
     timestamp REAL NOT NULL,
-    decision_id TEXT NOT NULL DEFAULT ''
+    decision_id TEXT NOT NULL DEFAULT '',
+    -- Which strategy produced the order: ``grok`` (a model proposal),
+    -- ``protective`` (a stop loss / take profit) or ``risk_stop`` (the
+    -- portfolio level stop).  It tells the audit *who* placed the order.
+    strategy TEXT NOT NULL DEFAULT '',
+    -- Why the order was placed (for a protective exit: which level was hit).
+    reason TEXT NOT NULL DEFAULT ''
 );
 
 -- The verbatim conversation with the model: the messages that were sent and
@@ -178,6 +184,12 @@ class OrderRecord:
     timestamp: float = field(default_factory=time.time)
     #: The decision that produced this order (empty for orders without one).
     decision_id: str = ""
+    #: Which strategy placed the order: ``grok`` (model proposal),
+    #: ``protective`` (stop loss / take profit) or ``risk_stop`` (the
+    #: portfolio level stop).  Empty for orders of an older version.
+    strategy: str = ""
+    #: Why the order was placed (for a protective exit: which level was hit).
+    reason: str = ""
 
 
 @dataclass
@@ -262,6 +274,16 @@ class AuditStore:
                 "ALTER TABLE orders ADD COLUMN decision_id TEXT NOT NULL DEFAULT ''"
             )
             logger.info("migrated the audit database: added orders.decision_id")
+        if "strategy" not in columns:
+            self._conn.execute(
+                "ALTER TABLE orders ADD COLUMN strategy TEXT NOT NULL DEFAULT ''"
+            )
+            logger.info("migrated the audit database: added orders.strategy")
+        if "reason" not in columns:
+            self._conn.execute(
+                "ALTER TABLE orders ADD COLUMN reason TEXT NOT NULL DEFAULT ''"
+            )
+            logger.info("migrated the audit database: added orders.reason")
         decision_columns = {
             row[1] for row in self._conn.execute("PRAGMA table_info(decisions)").fetchall()
         }
@@ -402,7 +424,7 @@ class AuditStore:
             self._conn.execute(
                 "INSERT OR REPLACE INTO orders (client_order_id, exchange_order_id, symbol, side,"
                 " order_type, qty, price, status, filled_qty, avg_fill_price, pnl, timestamp,"
-                " decision_id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                " decision_id, strategy, reason) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (
                     entry.client_order_id,
                     entry.exchange_order_id,
@@ -417,6 +439,8 @@ class AuditStore:
                     entry.pnl,
                     entry.timestamp,
                     entry.decision_id,
+                    entry.strategy,
+                    entry.reason,
                 ),
             )
 
