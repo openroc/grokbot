@@ -11,11 +11,12 @@ Modules
 ``http``         resilient HTTP transport (retries, rate limit, breaker)
 ``clients``      Binance REST client and credential handling
 ``llm``          Grok client, decision schema, prompts and read-only tools
+``screening``    deterministic screening rules (online and replay share them)
 ``decision``     market snapshot -> Grok proposal -> screened signal
 ``triggers``     gate that decides when the model may think
 ``features``     technical indicators
 ``intel``        news and sentiment ingestion
-``marketdata``   order-book collection and recording
+``marketdata``   order-book collection, recording and snapshot building
 ``strategy``     trading strategies and the signal model
 ``risk``         position sizing, exposure limits and pre-trade guards
 ``execution``    brokers (paper/live) and the execution engine

@@ -41,7 +41,8 @@ src/grokbot/
 ├── app.py              TradingApp：装配全部组件、驱动主循环
 ├── cli.py              `grokbot` 命令行入口
 ├── config.py           配置模型（YAML + 环境变量覆盖 + 加载即校验）
-├── decision.py         认知层与决策层的边界
+├── decision.py         认知层与决策层的边界（门面模块，见 §8）
+├── screening.py        确定性筛查规则（契约层，在线与回放共用）
 ├── triggers.py         触发门控：什么时候允许模型思考
 ├── killswitch.py       文件式紧急停止
 ├── alerts.py           飞书 / Telegram / Slack 通知
@@ -55,8 +56,8 @@ src/grokbot/
 ├── llm/                模型层
 ├── features/           技术指标
 ├── intel/              舆情与情绪
-├── marketdata/         行情采集与录制
-├── strategy/           策略接口与注册表
+├── marketdata/         行情采集、录制与快照构建
+├── strategy/           策略接口、契约协议与注册表
 ├── risk/               风控网关
 ├── execution/          OMS 与 broker
 └── simulation/         仿真 / 回测 / 回放
@@ -122,15 +123,21 @@ K 线不足时对应指标缺失（值为 `None`），**不会抛异常**。
 
 `decision.py` 负责组装快照并做确定性筛查：
 
-| 函数 | 职责 |
-| --- | --- |
-| `SnapshotBuilder.build()` | 组装 `MarketSnapshot`（盘口、K 线、指标、新闻、持仓、组合） |
-| `DecisionEngine.decide()` | 硬超时调用模型 → 降级 → 筛查 |
-| `screen_decision()` | **模块级**的确定性筛查规则（在线与回放共用） |
+| 函数 | 职责 | 现在的家 |
+| --- | --- | --- |
+| `SnapshotBuilder.build()` | 组装 `MarketSnapshot`（盘口、K 线、指标、新闻、持仓、组合） | `marketdata/snapshot.py` |
+| `DecisionEngine.decide()` | 硬超时调用模型 → 降级 → 筛查 | `decision.py` |
+| `screen_decision()` | **模块级**的确定性筛查规则（在线与回放共用） | `screening.py` |
 
 > `screen_decision()` 放在模块级是刻意的：在线引擎和 `simulation/replay.py`
 > 调用的是**同一个函数**，因此 `grokbot replay` 复现的是实盘当时真正的判定逻辑，
 > 而不是另一套近似实现。
+
+> 2026-12 的一次分层解耦把上面三者拆到了三个层：快照构建是**基础设施**
+> （`marketdata/snapshot.py`），筛查规则是**契约**（`screening.py`），
+> 只有真正调用模型的运行时留在 `decision.py`。`decision.py` 仍然 re-export
+> 全部旧名字（`SnapshotBuilder`、`screen_decision`、`map_action` …），
+> 所以 `from grokbot.decision import ...` 的老代码不受影响。详见 §8。
 
 ### 3.6 触发门控 `triggers.py`
 
@@ -272,3 +279,148 @@ broker 有三个实现：`paper.py`（纸面撮合）、`live.py`（真实下单
 5. **密钥不落配置。** 配置里只有环境变量名。
 6. **所有拒绝都要有名字。** 每一条拒绝都带 `rule` 字段，便于事后统计。
 7. **在线与回放同源。** 共享 `screen_decision()` 与同一条 `risk → engine` 链路。
+
+---
+
+## 8. 分层规则与依赖地图
+
+> 本节的数据由 AST 解析 `src/grokbot/**/*.py` 的 `import` 语句实测得出，
+> 并由 `tests/test_layering.py` 在每次测试运行时重新校验。
+> 文档与测试用同一张层表（层表写在测试里，测试同时检查本文档没有漂移）。
+
+### 8.1 层表
+
+层号越大越靠上。**一个模块只能导入层号 ≤ 自身层号的模块**（向下或同层），
+向上导入即为违规。
+
+| 层 | 名称 | 模块 |
+| --- | --- | --- |
+| L0 | 内核 kernel | `errors`、`logging_setup`、`models`、`config` |
+| L1 | 契约 contracts | `llm.schema`、`screening`、`strategy.base`、`strategy.provider` |
+| L2 | 基础设施 infrastructure | `http`、`clients.binance`、`marketdata.collector`、`marketdata.recorder`、`marketdata.snapshot`、`features.indicators`、`intel.news`、`intel.sentiment`、`triggers` |
+| L3 | 策略与风控 strategy & risk | `strategy.grok_strategy`、`strategy.strategies`、`risk.guards`、`risk.manager` |
+| L4 | 认知 cognition | `llm.grok`、`llm.prompts`、`llm.tools`、`decision` |
+| L5 | 执行与副作用 execution & side effects | `execution.broker`、`execution.engine`、`execution.live`、`execution.paper`、`audit`、`monitoring`、`alerts`、`killswitch`、`archive` |
+| L6 | 应用与展示 application & presentation | `app`、`web.server`、`web.state` |
+| L7 | 入口与仿真 entry points & simulation | `cli`、`simulation.backtest`、`simulation.replay`、`simulation.synthetic`、`simulation.metrics` |
+
+几条容易忽略的安排：
+
+- **契约层 L1 位于所有运行时之下**，因此「谁都可以依赖契约」这条规则不需要特例：
+  `screening`（确定性筛查）、`strategy.base`（Action/Signal/Strategy）、
+  `strategy.provider`（DecisionProvider / SnapshotFactory 协议）、`llm.schema`（模型输出契约）。
+- **策略层 L3 位于模型运行时 L4 之下**：策略只表达意图并套用确定性契约，
+  决策引擎是组合根（`app.py` / `cli.py`）从上面注入的实现细节。
+- **包 `__init__.py` 是聚合点，不参与分层判定**。`grokbot.llm` re-export
+  `grok`、`prompts`、`schema`、`tools`，被导入的成员各自受本层规则约束；
+  解析相对导入时 `from . import schema` 记为 `llm.schema` 这一条边，而不是记到包 `llm` 上。
+
+### 8.2 规则
+
+1. **只能向下或同层**：源模块层号 ≥ 目标模块层号，否则判为违规边。
+2. **契约层人人可依赖**：契约层自身不得上行，它只依赖内核（L0）。
+3. **新模块必须登记层号**：层表里没有的模块会让 `tests/test_layering.py` 失败，
+   避免出现「没人管」的模块。
+4. **公开 API 不变**：模块搬家时旧路径用 re-export 兜底
+   （`grokbot.decision.screen_decision`、`grokbot.decision.SnapshotBuilder` 等都还在）。
+5. **组合根负责接线**：跨层协作由 `app.py` / `cli.py` 完成，底层模块不反向依赖上层。
+
+### 8.3 实测依赖地图（解耦后）
+
+`模块 -> 直接导入的 grokbot 模块`：
+
+```
+alerts                 -> config, http, logging_setup
+app                    -> alerts, audit, clients.binance, config, decision, errors,
+                          execution.broker, execution.engine, execution.live, execution.paper,
+                          http, intel.news, intel.sentiment, killswitch, llm.grok, llm.tools,
+                          logging_setup, marketdata.collector, marketdata.recorder, models,
+                          monitoring, risk.guards, risk.manager, strategy.base, triggers,
+                          web.server, web.state
+archive                -> audit, errors, logging_setup
+audit                  -> errors, logging_setup
+cli                    -> alerts, app, archive, audit, clients.binance, config, decision,
+                          errors, http, intel.sentiment, killswitch, llm.grok, logging_setup,
+                          marketdata.recorder, models, simulation.backtest, simulation.replay,
+                          simulation.synthetic, strategy.strategies, web.server, web.state
+clients.binance        -> errors, http, logging_setup, models
+config                 -> errors
+decision               -> config, errors, llm.grok, llm.schema, logging_setup,
+                          marketdata.snapshot, models, screening, strategy.base
+execution.broker       -> models
+execution.engine       -> config, errors, execution.broker, logging_setup, models, monitoring,
+                          risk.guards, risk.manager, strategy.base
+execution.live         -> clients.binance, errors, execution.broker, logging_setup, models
+execution.paper        -> execution.broker, logging_setup, models
+features.indicators    -> logging_setup
+http                   -> config, errors, logging_setup
+intel.news             -> http, logging_setup
+intel.sentiment        -> intel.news, logging_setup
+killswitch             -> logging_setup
+llm.grok               -> config, errors, http, llm.prompts, llm.schema, logging_setup
+llm.schema             -> errors
+marketdata.collector   -> config, errors, logging_setup, models
+marketdata.recorder    -> logging_setup, models
+marketdata.snapshot    -> features.indicators, logging_setup, models
+monitoring             -> logging_setup
+risk.guards            -> errors, logging_setup, models
+risk.manager           -> config, errors, logging_setup, models, strategy.base
+screening              -> config, llm.schema, models, strategy.base
+simulation.backtest    -> config, execution.broker, execution.engine, execution.paper,
+                          logging_setup, models, monitoring, risk.guards, risk.manager,
+                          simulation.metrics, strategy.base
+simulation.replay      -> config, logging_setup, models, simulation.backtest, strategy.grok_strategy
+simulation.synthetic   -> models
+strategy.base          -> models
+strategy.grok_strategy -> config, llm.schema, logging_setup, marketdata.snapshot, models,
+                          screening, strategy.base, strategy.provider
+strategy.provider      -> models, strategy.base
+strategy.strategies    -> logging_setup, models, strategy.base, strategy.grok_strategy
+triggers               -> config, logging_setup
+web.server             -> errors, logging_setup, web.state
+web.state              -> audit, logging_setup
+```
+
+扇入最高的几个模块：`logging_setup` 29、`models` 21、`errors` 16、`config` 14、
+`strategy.base` 9、`http` 6 —— 都是内核/契约层，这正是期望的形状：
+「谁都需要日志和模型类型，但没有人需要知道谁需要它们」。
+
+### 8.4 这次解耦消掉的上行边
+
+解耦前实测存在的两条层间反向依赖：
+
+| 上行边 | 后果 | 现在的做法 |
+| --- | --- | --- |
+| `strategy.grok_strategy → decision` | 策略层直接依赖认知运行时 | 引入 `strategy/provider.py` 的 `DecisionProvider` 协议，`GrokStrategy` 只吃协议；`DecisionEngine` 由组合根注入 |
+| `strategy.grok_strategy → llm.grok` | 经 `decision` 传递性地把整个 LLM + HTTP 栈拖进策略层 | 策略层不再导入 `llm.grok`；回放策略改用契约层的 `screening.screen_decision` |
+
+另外一条原先被视作跨层上行的 `decision → strategy.base`（为了取 `Action`/`Signal`），
+通过把 `strategy.base` 明确归为**契约层 L1** 变成合法向下依赖，不再需要改代码。
+
+同时完成的搬迁（都是为了消除上面的上行边）：
+
+- `screening.py`（新）：`map_action`、`reference_price`、`stop_on_correct_side`、
+  `take_profit_on_correct_side`、`position_size`、`adjustment_side_is_correct`、
+  `adjustment_tightens`、`size_weight`、`hold_signal`、`screen_adjustment`、`screen_decision`；
+- `marketdata/snapshot.py`（新）：`SnapshotBuilder`（它组装市场上下文，不属于认知运行时）；
+- `strategy/provider.py`（新）：`DecisionProvider`、`DecisionOutcomeProtocol`、`SnapshotFactory`；
+- `decision.py` 变成**门面模块**：保留 `DecisionEngine`、`DecisionOutcome`、`build_grok_client`，
+  并 re-export 上面搬走的旧名字。
+
+### 8.5 怎么验证
+
+```bash
+python -m pytest tests/test_layering.py -q
+```
+
+这个文件里的检查器用 AST 解析每个模块的导入（含相对导入 `from . import x`、
+`..x`，以及包 `__init__.py` 的聚合边），逐条对照层表判定：
+
+- `test_no_upward_imports`：全包没有向上导入；
+- `test_every_module_has_a_layer` / `test_layer_table_matches_the_package`：层表与真实模块双向对齐；
+- `test_checker_flags_a_synthetic_upward_import`：用一个故意违规的导入证明检查器真的能报警；
+- `test_checker_resolves_relative_imports`：相对导入解析正确；
+- `test_package_init_aggregation_edges_are_not_violations`：聚合边不被误判；
+- `test_strategy_layer_does_not_import_the_decision_runtime`：策略层不得回退到依赖运行时；
+- `test_public_api_of_the_decision_module_is_stable` 等：公开 API 与策略注册名不变；
+- `test_architecture_document_lists_every_layer`：本文档不得与层表漂移。

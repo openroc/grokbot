@@ -1,6 +1,6 @@
 # grokbot verification report
 
-- Generated: `2026-12-15T01:03:27+00:00`
+- Generated: `2026-12-22T00:28:49+00:00`
 - Python: `3.11.15`
 - Platform: `Windows 10 (AMD64)`
 - Command: `python scripts/verify.py`
@@ -10,12 +10,12 @@
 | metric | value |
 | --- | --- |
 | exit code | 0 |
-| tests collected | 626 |
-| passed | 626 |
+| tests collected | 641 |
+| passed | 641 |
 | failed | 0 |
 | errors | 0 |
 | skipped | 0 |
-| duration | 49.282 s |
+| duration | 54.396 s |
 
 ### Test files
 
@@ -50,6 +50,7 @@
 | `tests/test_http.py` | 11/11 passed | |
 | `tests/test_intel.py` | 18/18 passed | |
 | `tests/test_killswitch.py` | 6/6 passed | |
+| `tests/test_layering.py` | 15/15 passed | |
 | `tests/test_llm_grok.py` | 12/12 passed | |
 | `tests/test_llm_schema.py` | 23/23 passed | |
 | `tests/test_llm_tools.py` | 10/10 passed | |

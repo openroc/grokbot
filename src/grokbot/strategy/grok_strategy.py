@@ -5,8 +5,10 @@ The backtest/replay machinery, however, works with the :class:`Strategy`
 interface (``on_book(context) -> Signal``).  This module bridges the two:
 
 ``GrokStrategy``
-    Wraps a live :class:`~grokbot.decision.DecisionEngine` behind the strategy
-    interface, so the model can also be evaluated inside a simulation.
+    Wraps a live decision provider (:class:`~grokbot.strategy.provider.DecisionProvider`)
+    behind the strategy interface, so the model can also be evaluated inside
+    a simulation.  The provider is injected by the composition root; this
+    module never imports the decision runtime itself.
 
 ``RecordedDecisionStrategy``
     Replays decisions that were recorded earlier (from the audit store or a
@@ -24,16 +26,36 @@ from pathlib import Path
 from typing import Any, Iterable, Mapping, Sequence
 
 from ..config import RiskConfig
-from ..decision import DecisionEngine, SnapshotBuilder, screen_decision
 from ..llm.schema import DecisionError, TradingDecision
 from ..llm.schema import LEGACY_POSITION_KEY as LEGACY_POSITION_KEY
 from ..llm.schema import MAX_POSITION_PERCENT as MAX_POSITION_PERCENT
 from ..llm.schema import legacy_position_to_percent
 from ..logging_setup import get_logger
+from ..marketdata.snapshot import SnapshotBuilder
 from ..models import MarketSnapshot, OrderBook, Portfolio
+from ..screening import screen_decision
 from .base import Action, Signal, Strategy, StrategyContext
+from .provider import DecisionProvider, SnapshotFactory
 
 logger = get_logger("strategy.grok")
+
+
+def _risk_of(engine: DecisionProvider | None) -> RiskConfig:
+    """Return the risk configuration of the decision provider.
+
+    A provider that does not expose one is a programming error, not a reason
+    to silently fall back to the default limits: the caller can pass
+    ``risk=...`` explicitly.
+    """
+    if engine is None:
+        return RiskConfig()
+    risk = getattr(engine, "risk", None)
+    if risk is None:
+        raise TypeError(
+            "the decision provider does not expose a 'risk' configuration; "
+            "pass risk=... to GrokStrategy explicitly"
+        )
+    return risk
 
 
 def snapshot_from_book(
@@ -70,15 +92,15 @@ class GrokStrategy(Strategy):
     def __init__(
         self,
         *,
-        engine: DecisionEngine | None = None,
-        builder: SnapshotBuilder | None = None,
+        engine: DecisionProvider | None = None,
+        builder: SnapshotFactory | None = None,
         risk: RiskConfig | None = None,
         **_ignored: object,
     ) -> None:
         super().__init__()
         self.engine = engine
-        self.builder = builder or SnapshotBuilder()
-        self.risk = risk or (engine.risk if engine is not None else RiskConfig())
+        self.builder: SnapshotFactory = builder or SnapshotBuilder()
+        self.risk = risk or _risk_of(engine)
         self.last_outcome: Any = None
 
     def on_book(self, context: StrategyContext) -> Signal:
