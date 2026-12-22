@@ -97,9 +97,9 @@ grok:
   api_key_env: "XAI_API_KEY"    # name of the environment variable, never the key itself
   temperature: 0.2
   max_tokens: 1024
-  timeout_s: 15.0               # timeout of a single HTTP request to the model
-  decision_timeout_s: 120.0     # hard timeout of one decision (must cover the
-                                # HTTP retry budget: 4 x 15s + back-off ~ 84s)
+  timeout_s: 120.0              # timeout of a single HTTP request to the model
+  decision_timeout_s: 600.0    # hard timeout of one decision (must cover the
+                                # HTTP retry budget: 4 x 120s + back-off ~ 504s)
   max_tool_rounds: 3
   daily_token_budget: 2000000
   enable_live_search: false
